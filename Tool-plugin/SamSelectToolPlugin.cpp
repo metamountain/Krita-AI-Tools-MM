@@ -30,7 +30,7 @@ public:
     KisToolSamSelectFactory()
         : KoToolFactoryBase(TOOL_ID)
     {
-        setToolTip(i18n("SAM 2.1 Large Select"));
+        setToolTip(i18n("SAM 2.1 Large Select — Click: point · Drag: box · Shift: add · Alt: subtract · Right-click icon: settings"));
         setSection(ToolBoxSection::Select);
         // Built-in selection tools use priorities 0-15, so 100 keeps the
         // tool last in the Selections section.
@@ -55,7 +55,7 @@ public:
     KisToolRemoveBgFactory()
         : KoToolFactoryBase(REMOVE_BG_TOOL_ID)
     {
-        setToolTip(i18n("Remove Background (BiRefNet / RMBG 2.0)"));
+        setToolTip(i18n("Remove Background (BiRefNet / RMBG 2.0) — Click: full image / active selection · Drag: box cutout · Right-click icon: settings"));
         setSection(ToolBoxSection::Select);
         // Priority 101 keeps it right after the SAM 2.1 Select tool (100).
         setPriority(101);

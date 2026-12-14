@@ -1317,7 +1317,7 @@ QWidget *KisToolRemoveBg::createOptionWidget()
     m_connLamp = new QLabel(bgWidget);
     m_connLamp->setFixedSize(10, 10);
     statusRow->addWidget(m_connLamp);
-    m_statusLabel = new QLabel(i18n("Ready"), bgWidget);
+    m_statusLabel = new QLabel(i18n("Click: full/selection · Drag: box"), bgWidget);
     m_statusLabel->setWordWrap(false);
     statusRow->addWidget(m_statusLabel, 1);
     QToolButton *serverButton = new QToolButton(bgWidget);

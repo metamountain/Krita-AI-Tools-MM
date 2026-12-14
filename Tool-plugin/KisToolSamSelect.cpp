@@ -834,7 +834,7 @@ QWidget *KisToolSamSelect::createOptionWidget()
     m_connLamp = new QLabel(samWidget);
     m_connLamp->setFixedSize(10, 10);
     statusRow->addWidget(m_connLamp);
-    m_statusLabel = new QLabel(i18n("Ready"), samWidget);
+    m_statusLabel = new QLabel(i18n("Click: point · Drag: box · 1/2/3"), samWidget);
     m_statusLabel->setWordWrap(false);
     statusRow->addWidget(m_statusLabel, 1);
     QToolButton *serverButton = new QToolButton(samWidget);
