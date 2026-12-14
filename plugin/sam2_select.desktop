@@ -4,4 +4,4 @@ ServiceTypes=Krita/PythonPlugin
 X-KDE-Library=sam2_select
 X-Python-2-Compatible=false
 Name=SAM 2.1 Large Select
-Comment=Interactive SAM 2.1 Large object selection via ComfyUI
+Comment=Native SAM 2.1 Large selection tool for Krita 6.0.5 Windows (direct-on-canvas prompts)

@@ -1,5 +1,5 @@
 {
-    "Id": "SAM 2.1 Large Select Toolbox Launcher",
+    "Id": "SAM 2.1 Large Select",
     "Type": "Service",
     "X-KDE-Library": "kritatoolsamselect",
     "X-KDE-ServiceTypes": [

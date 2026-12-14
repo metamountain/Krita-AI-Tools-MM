@@ -1,0 +1,11 @@
+# Pitfalls
+
+**Author:** oc (qwen4-35b-a3b-seppia), 2026-12-14 · unverified
+
+- `tools/compat/load_test.py` (shared with krita-clonestamp) probes `Qt6Gui.dll`, `Qt6Core.dll` and `libkritaui.dll` via `GetModuleHandleW` after `LoadLibraryEx`. If the tested DLL does **not** statically import a probed module, `GetModuleHandleW` returns NULL and the follow-up `GetModuleFileNameW(NULL, ...)` prints the *host process* path (e.g. `python.exe`) instead — a misleading "wrong DLL location" line even though the load fully succeeded (`LOADED OK`, exit 0). A plugin whose symbols all live in `libkritaflake`/`libKF6I18n`/Qt will show this for `libkritaui.dll` even when it links against it; only trust the `LOADED OK`/exit code and the Qt lines. Evidence: `tmp/11-samselect-toolbox-report.md` §3 (kritatoolsamselect.dll load test).
+
+**Author:** oc (qwen4-35b-a3b-seppia), 2026-12-14 · unverified
+
+- Re-running CMake configure on `build611` fails with `Qt6 qtpaths call failed: Exit code 0xc0000135` (STATUS_DLL_NOT_FOUND) unless `D:\_Code\Krita\dev\llvm-mingw\x86_64-w64-mingw32\bin` is on PATH: `env611`'s `qtpaths.exe` is llvm-mingw-built and imports `libc++.dll`, which exists only in that target bin dir — `env611\env.bat` puts only `_install\bin` + `_install\lib` on PATH, and neither contains `libc++.dll`. Fix: prepend `llvm-mingw\x86_64-w64-mingw32\bin` (and `llvm-mingw\bin`) before invoking cmake. Evidence: configure log of 2026-12-14 (`tmp/13-samselect-native-report.md` §2).
+- `kis_input_manager.h` lives in `libs/ui/input/`, which `kritaui` does **not** export as a public include directory. Out-of-tree tool plugins that need `KisInputManager::attachPriorityEventFilter()` (e.g. to consume right-clicks, like `KisToolOutlineBase` does) must add `target_include_directories(<target> PRIVATE ${CMAKE_SOURCE_DIR}/libs/ui/input)` or compilation fails with "file not found". Evidence: first build of `tool_samselect` 2026-12-14.
+- Qt 6.11: `QMouseEvent::pos()` / `QTabletEvent::pos()` are deprecated (`QT_DEPRECATED_VERSION_X_6_0("Use position()")`); the strict `-Wdeprecated-declarations` check flags them. Use `position()` (returns `QPointF`) instead. Evidence: `KisToolSamSelect.cpp` eventFilter, 2026-12-14.
