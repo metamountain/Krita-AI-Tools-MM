@@ -231,9 +231,12 @@ void KisToolRemoveBg::submitRequest(bool box, const QRectF &boxRect, SelectionAc
     m_pendingAction = (action == SELECTION_DEFAULT) ? SELECTION_REPLACE : action;
 
     if (m_activeReply) {
-        // A run is already in flight; ignore the new request (one run at a
-        // time keeps the UI and the GPU state simple and predictable).
-        return;
+        // User started a newer canvas click or box drag: cancel the in-flight
+        // request so a dragged box right after clicking the toolbox icon wins
+        // immediately instead of being dropped.
+        QNetworkReply *stale = m_activeReply;
+        cancelActiveRequest();
+        stale->abort();
     }
     sendRun(box ? &m_pendingBoxRect : nullptr);
 }
