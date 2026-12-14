@@ -29,9 +29,13 @@ class QToolButton;
  * on top of Krita's native KisToolSelect base (Acly Vision Tools style).
  *
  * A short click (< 6 view px) sends the whole canvas/layer to the RMBG server;
- * a hold-and-drag (>= 6 view px) restricts the run to the dragged box. The
- * returned 8-bit soft alpha matte is applied in one of three output modes:
+ * a hold-and-drag (>= 6 view px) restricts the run to the dragged box. An
+ * active Krita selection is used as a region criterion: the run is cropped to
+ * selectedExactRect() and the returned 8-bit soft alpha matte is multiplied by
+ * the selection's soft alpha (feathered edges blend, outside the selection
+ * stays 0). The matte is applied in one of four output modes:
  *  - Transparency Mask (default, non-destructive KisTransparencyMask node),
+ *  - New Layer (Cutout) (the cutout is copied to a new KisPaintLayer),
  *  - Selection (live Krita selection via KisSelectionToolHelper),
  *  - Erase Background (destructive alpha multiply on the current layer).
  *
@@ -69,7 +73,7 @@ private Q_SLOTS:
     void showToolBoxMenu(const QPoint &pos);
 
 private:
-    enum class OutputMode { Mask, Selection, Erase };
+    enum class OutputMode { Mask, NewLayer, Selection, Erase };
     enum class RequestKind { None, Run, Unload };
     enum class ConnState { Unknown, Connected, Disconnected };
 
@@ -102,7 +106,9 @@ private:
     void applyTransparencyMask(KisPixelSelectionSP selection,
                                const QString &modelLabel);
     void applySelection(KisPixelSelectionSP selection, SelectionAction action);
-    void applyErase(const QImage &matte, const QRect &matteBounds);
+    void applyNewLayer(KisPixelSelectionSP selection, const QRect &matteBounds,
+                       const QString &modelLabel);
+    void applyErase(KisPixelSelectionSP selection, const QRect &matteBounds);
     bool canEraseCurrentNode();
     void updateCanvas();
 
@@ -148,6 +154,11 @@ private:
     QRect m_pendingBoxRect;
     SelectionAction m_pendingAction { SELECTION_REPLACE };
     QRect m_pendingSourceBounds; // bounds of the captured source image
+    // Soft alpha of the active Krita selection over the source bounds, captured
+    // when sendRun() crops the run to an existing selection (see handleRunReply()
+    // for the matte multiplication). Canvas coordinates == m_pendingSourceBounds.
+    QImage m_pendingSelectionMask;
+    bool m_pendingHasSelectionMask { false };
 
     // Live click-or-drag gesture: short click -> full image, hold-and-drag -> box.
     bool m_dragging { false };
@@ -169,7 +180,7 @@ private:
     QProgressBar *m_progressBar { nullptr };
     QComboBox *m_modelCombo { nullptr };
     QCheckBox *m_invertCheck { nullptr };
-    QToolButton *m_modeButtons[3] { nullptr, nullptr, nullptr }; // Mask/Selection/Erase
+    QToolButton *m_modeButtons[4] { nullptr, nullptr, nullptr, nullptr }; // Mask/NewLayer/Selection/Erase
 };
 
 #endif // KIS_TOOL_REMOVE_BG_H_

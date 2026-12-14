@@ -985,9 +985,7 @@ void KisToolSamSelect::showToolBoxMenu(const QPoint &pos)
     }
 
     QMenu menu(button);
-    QAction *header = menu.addAction(i18n("SAM 2.1 Select"));
-    header->setEnabled(false);
-    menu.addSeparator();
+    menu.addSection(i18n("SAM 2.1 Select"));
 
     // -- Selection action (exclusive, synced with KisSelectionOptions) -------
     if (selOpts) {
@@ -1014,10 +1012,10 @@ void KisToolSamSelect::showToolBoxMenu(const QPoint &pos)
                 selOpts->setAction(action);
             });
         }
-        menu.addSeparator();
     }
 
-    // -- Sample Layers (exclusive, synced with KisSelectionOptions) ----------
+    // -- Source & Candidates -------------------------------------------------
+    menu.addSection(i18n("Source"));
     if (selOpts) {
         QActionGroup *layerGroup = new QActionGroup(&menu);
         layerGroup->setExclusive(true);
@@ -1036,18 +1034,19 @@ void KisToolSamSelect::showToolBoxMenu(const QPoint &pos)
         connect(currentLayerAct, &QAction::triggered, this, [selOpts]() {
             selOpts->setReferenceLayers(KisSelectionOptions::CurrentLayer);
         });
-        menu.addSeparator();
     }
 
-    // -- Candidates (only when the last predict returned masks) -------------
     if (!m_masks.isEmpty()) {
-        QAction *candHeader = menu.addAction(i18n("Candidates"));
-        candHeader->setEnabled(false);
-        QActionGroup *candGroup = new QActionGroup(&menu);
+        QMenu *candMenu = menu.addMenu(i18n("Candidates"));
+        QActionGroup *candGroup = new QActionGroup(candMenu);
         candGroup->setExclusive(true);
         const int count = qMin(3, static_cast<int>(m_masks.size()));
         for (int i = 0; i < count; ++i) {
-            QAction *act = menu.addAction(QStringLiteral("Candidate %1").arg(i + 1));
+            QString label = i18n("Candidate %1").arg(i + 1);
+            if (i < m_scores.size()) {
+                label += QStringLiteral(" · %1").arg(m_scores.at(i), 0, 'f', 2);
+            }
+            QAction *act = candMenu->addAction(label);
             act->setCheckable(true);
             act->setChecked(i == m_activeCandidate);
             candGroup->addAction(act);
@@ -1057,11 +1056,9 @@ void KisToolSamSelect::showToolBoxMenu(const QPoint &pos)
                 refreshCandidateButtons();
             });
         }
-        menu.addSeparator();
     }
 
-    // -- Invert (checkable, synced with the option-widget checkbox) ----------
-    QAction *invertAct = menu.addAction(i18n("Invert"));
+    QAction *invertAct = menu.addAction(i18n("Invert Mask"));
     invertAct->setCheckable(true);
     invertAct->setChecked(m_invertCheck && m_invertCheck->isChecked());
     connect(invertAct, &QAction::toggled, this, [this](bool on) {
@@ -1070,23 +1067,21 @@ void KisToolSamSelect::showToolBoxMenu(const QPoint &pos)
         }
     });
 
-    // -- Server connection ---------------------------------------------------
-    menu.addSeparator();
-    QAction *connAct = menu.addAction(m_connState == ConnState::Connected
-                                          ? i18n("Server: Connected")
-                                          : i18n("Server: Disconnected"));
-    connAct->setEnabled(false);
-    QAction *serverUrlAct = menu.addAction(i18n("ComfyUI Server URL..."));
+    // -- Server & Dock -------------------------------------------------------
+    menu.addSection(i18n("Server"));
+    QMenu *serverMenu = menu.addMenu(m_connState == ConnState::Connected
+                                         ? i18n("ComfyUI: Connected")
+                                         : i18n("ComfyUI: Disconnected"));
+    QAction *serverUrlAct = serverMenu->addAction(i18n("Server URL..."));
     connect(serverUrlAct, &QAction::triggered,
             this, &KisToolSamSelect::configureServerUrl);
-    QAction *testAct = menu.addAction(i18n("Test Connection"));
+    QAction *testAct = serverMenu->addAction(i18n("Test Connection"));
     connect(testAct, &QAction::triggered,
             this, &KisToolSamSelect::checkServerHealth);
-
-    // -- Free VRAM / Show Tool Options ---------------------------------------
-    menu.addSeparator();
-    QAction *freeAct = menu.addAction(i18n("Free VRAM"));
+    serverMenu->addSeparator();
+    QAction *freeAct = serverMenu->addAction(i18n("Free VRAM"));
     connect(freeAct, &QAction::triggered, this, &KisToolSamSelect::freeVram);
+
     QAction *showAct = menu.addAction(i18n("Show Tool Options"));
     connect(showAct, &QAction::triggered, this, [this]() {
         KisCanvas2 *kisCanvas = qobject_cast<KisCanvas2 *>(canvas());

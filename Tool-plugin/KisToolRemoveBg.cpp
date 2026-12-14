@@ -11,6 +11,7 @@
 #include <kundo2command.h>
 
 #include <KoColorSpace.h>
+#include <KoColorSpaceConstants.h>
 #include <KoPointerEvent.h>
 #include <KoViewConverter.h>
 
@@ -26,9 +27,12 @@
 #include <kis_node.h>
 #include <kis_node_commands_adapter.h>
 #include <kis_paint_device.h>
+#include <kis_paint_layer.h>
+#include <kis_painter.h>
 #include <kis_pixel_selection.h>
 #include <kis_processing_applicator.h>
 #include <kis_sequential_iterator.h>
+#include <kis_selection.h>
 #include <kis_selection_filters.h>
 #include <kis_selection_options.h>
 #include <kis_selection_tool_helper.h>
@@ -136,9 +140,11 @@ void KisToolRemoveBg::paint(QPainter &gc, const KoViewConverter &converter)
 // ---------------------------------------------------------------------------
 // Pointer input -- one combined click-or-drag gesture. Short click (< 6 view px
 // movement) removes the background of the whole canvas/layer; hold-and-drag
-// (>= 6 view px) restricts the run to the dragged box. Shift/Alt combinations
-// are handled natively by KisToolSelectBase and resolved via selectionAction()
-// at release time (snapshotted before endSelectInteraction()).
+// (>= 6 view px) restricts the run to the dragged box. An active Krita
+// selection restricts the run to selectedExactRect() when there is no drag
+// box (except Shift+Add / Alt+Subtract in Selection output mode). Shift/Alt
+// combinations are handled natively by KisToolSelectBase and resolved via
+// selectionAction() at release time (snapshotted before endSelectInteraction()).
 // ---------------------------------------------------------------------------
 
 void KisToolRemoveBg::beginPrimaryAction(KoPointerEvent *event)
@@ -348,6 +354,44 @@ void KisToolRemoveBg::sendRun(const QRect *boxRect)
         return;
     }
 
+    // Region criterion: when there is no manual drag box, an active Krita
+    // selection restricts the run to its exact bounds and its soft alpha is
+    // captured for the matte multiplication in handleRunReply(). Exception:
+    // Shift+Add / Alt+Subtract in Selection output mode select new objects
+    // anywhere on the canvas, so they ignore any existing selection.
+    m_pendingHasSelectionMask = false;
+    m_pendingSelectionMask = QImage();
+    const QRect *cropRect = boxRect;
+    QRect selectionCropRect;
+    if (!boxRect) {
+        KisCanvas2 *kisCanvas = qobject_cast<KisCanvas2 *>(canvas());
+        KisSelectionSP activeSel = (kisCanvas && kisCanvas->viewManager())
+                                       ? kisCanvas->viewManager()->selection()
+                                       : KisSelectionSP();
+        const bool selectionModifiesExisting =
+            (m_outputMode == OutputMode::Selection)
+            && (m_pendingAction == SELECTION_ADD || m_pendingAction == SELECTION_SUBTRACT);
+        if (!selectionModifiesExisting
+            && activeSel && !activeSel->selectedExactRect().isEmpty()) {
+            selectionCropRect = activeSel->selectedExactRect().intersected(bounds);
+            if (!selectionCropRect.isEmpty() && activeSel->projection()) {
+                // Capture the selection's 8-bit soft alpha over the full source
+                // bounds so handleRunReply() can multiply the returned matte by
+                // it: outside the selection stays 0, feathered edges blend.
+                KisPixelSelectionSP selProjection = activeSel->projection();
+                m_pendingSelectionMask = QImage(bounds.width(), bounds.height(),
+                                                QImage::Format_Grayscale8);
+                for (int y = 0; y < bounds.height(); ++y) {
+                    selProjection->readBytes(
+                        reinterpret_cast<quint8 *>(m_pendingSelectionMask.scanLine(y)),
+                        bounds.x(), bounds.y() + y, bounds.width(), 1);
+                }
+                m_pendingHasSelectionMask = true;
+                cropRect = &selectionCropRect;
+            }
+        }
+    }
+
     QBuffer buffer;
     if (!buffer.open(QIODevice::WriteOnly) || !source.save(&buffer, "PNG")) {
         setStatusText(i18n("Failed to encode the canvas image"));
@@ -359,13 +403,13 @@ void KisToolRemoveBg::sendRun(const QRect *boxRect)
     // full-size matte with the result placed back at the box position).
     QString url = AiServerConfig::serverBaseUrl() + QStringLiteral("/rmbg/run?model=")
                   + QString::fromUtf8(QUrl::toPercentEncoding(m_selectedModel));
-    if (boxRect && !boxRect->isEmpty()) {
+    if (cropRect && !cropRect->isEmpty()) {
         // QRect::right()/bottom() are inclusive (x + width - 1); the server
         // expects the exclusive end, so compute it from x/y + width/height.
-        const int x0 = qBound(0, boxRect->x() - bounds.x(), bounds.width());
-        const int y0 = qBound(0, boxRect->y() - bounds.y(), bounds.height());
-        const int x1 = qBound(0, boxRect->x() + boxRect->width() - bounds.x(), bounds.width());
-        const int y1 = qBound(0, boxRect->y() + boxRect->height() - bounds.y(), bounds.height());
+        const int x0 = qBound(0, cropRect->x() - bounds.x(), bounds.width());
+        const int y0 = qBound(0, cropRect->y() - bounds.y(), bounds.height());
+        const int x1 = qBound(0, cropRect->x() + cropRect->width() - bounds.x(), bounds.width());
+        const int y1 = qBound(0, cropRect->y() + cropRect->height() - bounds.y(), bounds.height());
         const int w = x1 - x0;
         const int h = y1 - y0;
         if (w > 0 && h > 0) {
@@ -510,10 +554,38 @@ void KisToolRemoveBg::handleRunReply()
     setBusy(false);
     const QRect matteBounds = m_pendingSourceBounds;
 
+    // Intersect the returned 8-bit soft alpha with the active Krita selection
+    // captured at request time (if any): everything outside the selection
+    // becomes 0 and feathered selection edges blend smoothly with the matte.
+    if (m_pendingHasSelectionMask && !m_pendingSelectionMask.isNull()) {
+        QImage grayMatte = matte.convertToFormat(QImage::Format_Grayscale8);
+        if (grayMatte.size() != m_pendingSelectionMask.size()) {
+            grayMatte = grayMatte.scaled(m_pendingSelectionMask.size(),
+                                         Qt::IgnoreAspectRatio, Qt::FastTransformation);
+        }
+        for (int y = 0; y < grayMatte.height(); ++y) {
+            uchar *matteLine = grayMatte.scanLine(y);
+            const uchar *selLine = m_pendingSelectionMask.constScanLine(y);
+            for (int x = 0; x < grayMatte.width(); ++x) {
+                matteLine[x] = static_cast<uchar>((static_cast<int>(matteLine[x])
+                                                   * static_cast<int>(selLine[x]) + 127) / 255);
+            }
+        }
+        matte = grayMatte;
+    }
+
+    // All four output modes share this single pipeline: invert, grow/shrink,
+    // feather and anti-alias are applied here, once.
+    KisPixelSelectionSP selection = buildSelectionFromMatte(matte, matteBounds);
+    if (!selection) {
+        setStatusText(i18n("Remove BG: could not build the selection"));
+        return;
+    }
+
     bool erased = false;
     if (m_outputMode == OutputMode::Erase) {
         if (canEraseCurrentNode()) {
-            applyErase(matte, matteBounds);
+            applyErase(selection, matteBounds);
             erased = true;
         } else {
             showToast(i18n("Remove BG: layer not erasable, added a transparency mask instead"), 3500);
@@ -521,15 +593,17 @@ void KisToolRemoveBg::handleRunReply()
     }
 
     if (!erased) {
-        KisPixelSelectionSP selection = buildSelectionFromMatte(matte, matteBounds);
-        if (!selection) {
-            setStatusText(i18n("Remove BG: could not build the selection"));
-            return;
-        }
-        if (m_outputMode == OutputMode::Selection) {
+        switch (m_outputMode) {
+        case OutputMode::Selection:
             applySelection(selection, m_pendingAction);
-        } else {
+            break;
+        case OutputMode::NewLayer:
+            applyNewLayer(selection, matteBounds, currentModelLabel());
+            break;
+        case OutputMode::Mask:
+        default:
             applyTransparencyMask(selection, currentModelLabel());
+            break;
         }
     }
     if (!msHeader.isEmpty()) {
@@ -639,7 +713,7 @@ void KisToolRemoveBg::setModel(const QString &modelId)
 void KisToolRemoveBg::setOutputMode(OutputMode mode)
 {
     m_outputMode = mode;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         if (m_modeButtons[i]) {
             m_modeButtons[i]->setChecked(static_cast<int>(mode) == i);
         }
@@ -789,10 +863,10 @@ bool KisToolRemoveBg::canEraseCurrentNode()
     return static_cast<bool>(device);
 }
 
-void KisToolRemoveBg::applyErase(const QImage &matte, const QRect &matteBounds)
+void KisToolRemoveBg::applyErase(KisPixelSelectionSP selection, const QRect &matteBounds)
 {
     const KisImageSP image = currentImage();
-    if (!image) {
+    if (!image || !selection) {
         return;
     }
     const KisNodeSP node = currentNode();
@@ -805,10 +879,11 @@ void KisToolRemoveBg::applyErase(const QImage &matte, const QRect &matteBounds)
         return;
     }
 
-    const QImage gray = matte.convertToFormat(QImage::Format_Grayscale8);
     // Only touch the pixels the layer actually has, restricted to the matte
     // region. No full-device fallback: pixels outside the matte must keep their
-    // alpha, and multiplying them by 0 would wipe the whole layer.
+    // alpha, and multiplying them by 0 would wipe the whole layer. The unified
+    // selection already carries the active-selection intersection, invert,
+    // grow/shrink, feather and anti-alias.
     QRect applyRect = device->exactBounds().intersected(matteBounds);
     if (applyRect.isEmpty()) {
         setStatusText(i18n("Remove BG: nothing to erase in this region"));
@@ -822,30 +897,108 @@ void KisToolRemoveBg::applyErase(const QImage &matte, const QRect &matteBounds)
                                        KisProcessingApplicator::NONE,
                                        KisImageSignalVector(),
                                        kundo2_i18n("Remove Background"));
-    const bool invert = m_invert;
     applicator.applyCommand(new KisCommandUtils::LambdaCommand(
         kundo2_i18n("Remove Background"),
-        [device, cs, gray, applyRect, matteBounds, invert]() -> KUndo2Command * {
+        [device, cs, selection, applyRect]() -> KUndo2Command * {
             KisTransaction tx(kundo2_i18n("Remove Background"), device);
-            KisSequentialIterator it(device, applyRect);
-            while (it.nextPixel()) {
-                const int mx = it.x() - matteBounds.x();
-                const int my = it.y() - matteBounds.y();
-                uchar alpha = 0;
-                if (mx >= 0 && mx < gray.width()
-                    && my >= 0 && my < gray.height()) {
-                    alpha = gray.constScanLine(my)[mx];
-                }
-                if (invert) {
-                    alpha = static_cast<uchar>(255 - alpha);
-                }
-                cs->multiplyAlpha(it.rawData(), alpha, 1);
+            KisSequentialIterator dstIt(device, applyRect);
+            KisSequentialConstIterator selIt(selection, applyRect);
+            while (dstIt.nextPixel()) {
+                selIt.nextPixel();
+                cs->multiplyAlpha(dstIt.rawData(), *selIt.rawDataConst(), 1);
             }
             return tx.endAndTake();
         }));
     applicator.end();
     setStatusText(i18n("Background erased"));
     showToast(i18n("Remove BG: background erased"), 2000);
+}
+
+void KisToolRemoveBg::applyNewLayer(KisPixelSelectionSP selection,
+                                    const QRect &matteBounds,
+                                    const QString &modelLabel)
+{
+    const KisImageSP image = currentImage();
+    if (!image || !selection) {
+        return;
+    }
+    KisCanvas2 *kisCanvas = qobject_cast<KisCanvas2 *>(canvas());
+    if (!kisCanvas || !kisCanvas->viewManager()) {
+        return;
+    }
+
+    // Resolve the source device exactly like captureSourceImage(): the current
+    // node's projection in "Current Layer" mode, the merged image projection
+    // otherwise.
+    KisPaintDeviceSP srcDevice;
+    if (sampleLayersMode() == SampleCurrentLayer) {
+        const KisNodeSP node = currentNode();
+        if (node) {
+            srcDevice = node->projection();
+            if (!srcDevice) {
+                srcDevice = node->paintDevice();
+            }
+            if (srcDevice && srcDevice->exactBounds().isEmpty()) {
+                srcDevice = nullptr; // fall back to merged projection on empty layer
+            }
+        }
+    }
+    if (!srcDevice) {
+        srcDevice = image->projection();
+    }
+    if (!srcDevice) {
+        return;
+    }
+
+    // Tight, clean copy region: source pixels intersected with the matte region
+    // and with the processed selection, so the new layer contains only the cutout.
+    QRect copyRect = srcDevice->exactBounds().intersected(matteBounds);
+    const QRect selRect = selection->selectedExactRect();
+    if (!selRect.isEmpty()) {
+        copyRect = copyRect.intersected(selRect);
+    }
+    if (copyRect.isEmpty()) {
+        setStatusText(i18n("Remove BG: nothing to cut out"));
+        showToast(i18n("Remove BG: nothing to cut out"), 3000);
+        return;
+    }
+
+    KisPaintLayerSP newLayer = new KisPaintLayer(image,
+                                                 i18n("Cutout (%1)").arg(modelLabel),
+                                                 OPACITY_OPAQUE_U8,
+                                                 srcDevice->colorSpace());
+    KisPaintDeviceSP dstDevice = newLayer->paintDevice();
+
+    // Copy the source pixels, then apply the processed 8-bit soft alpha.
+    {
+        KisPainter gc(dstDevice);
+        gc.bitBlt(copyRect.topLeft(), srcDevice, copyRect);
+        gc.end();
+    }
+    {
+        const KoColorSpace *cs = dstDevice->colorSpace();
+        KisSequentialIterator dstIt(dstDevice, copyRect);
+        KisSequentialConstIterator selIt(selection, copyRect);
+        while (dstIt.nextPixel()) {
+            selIt.nextPixel();
+            cs->multiplyAlpha(dstIt.rawData(), *selIt.rawDataConst(), 1);
+        }
+    }
+
+    // Insert the new layer directly above the current node (or its nearest
+    // layer ancestor), inside the same parent group.
+    KisNodeSP anchor = currentNode();
+    while (anchor && !qobject_cast<KisLayer *>(anchor.data())) {
+        anchor = anchor->parent();
+    }
+    KisNodeSP parentGroup = (anchor && anchor->parent())
+                                ? anchor->parent()
+                                : KisNodeSP(image->root());
+    KisNodeCommandsAdapter adapter(kisCanvas->viewManager());
+    adapter.addNodeAsync(newLayer, parentGroup, anchor);
+
+    setStatusText(i18n("Cutout layer created"));
+    showToast(i18n("Remove BG: cutout layer created"), 2000);
 }
 
 void KisToolRemoveBg::updateCanvas()
@@ -927,18 +1080,20 @@ void KisToolRemoveBg::showToolBoxMenu(const QPoint &pos)
     }
 
     QMenu menu(button);
-    QAction *header = menu.addAction(i18n("Remove BG"));
-    header->setEnabled(false);
-    menu.addSeparator();
+    menu.addSection(i18n("Remove BG"));
 
-    // -- Model list (exclusive, synced with the ComboBox) -------------------
-    QActionGroup *modelGroup = new QActionGroup(&menu);
+    QAction *runAct = menu.addAction(i18n("Run Full Image"));
+    connect(runAct, &QAction::triggered, this, &KisToolRemoveBg::runFullImage);
+
+    // -- Model submenu (shows active model in title, keeps menu compact) -----
+    QMenu *modelMenu = menu.addMenu(i18n("Model: %1").arg(currentModelLabel()));
+    QActionGroup *modelGroup = new QActionGroup(modelMenu);
     modelGroup->setExclusive(true);
     for (const ModelEntry &entry : m_models) {
         if (!entry.available) {
             continue;
         }
-        QAction *act = menu.addAction(entry.label);
+        QAction *act = modelMenu->addAction(entry.label);
         act->setCheckable(true);
         act->setChecked(entry.id == m_selectedModel);
         modelGroup->addAction(act);
@@ -946,21 +1101,22 @@ void KisToolRemoveBg::showToolBoxMenu(const QPoint &pos)
             setModel(id);
         });
     }
-    menu.addSeparator();
 
-    // -- Output mode (exclusive) --------------------------------------------
+    // -- Output mode (exclusive) ---------------------------------------------
+    menu.addSection(i18n("Output"));
     QActionGroup *modeGroup = new QActionGroup(&menu);
     modeGroup->setExclusive(true);
     struct ModeDef {
         QString text;
         OutputMode mode;
     };
-    const ModeDef modeDefs[3] = {
+    const ModeDef modeDefs[4] = {
         { i18n("Transparency Mask"), OutputMode::Mask },
+        { i18n("New Layer (Cutout)"), OutputMode::NewLayer },
         { i18n("Selection"), OutputMode::Selection },
         { i18n("Erase Background"), OutputMode::Erase },
     };
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         QAction *act = menu.addAction(modeDefs[i].text);
         act->setCheckable(true);
         act->setChecked(static_cast<int>(m_outputMode) == i);
@@ -970,9 +1126,9 @@ void KisToolRemoveBg::showToolBoxMenu(const QPoint &pos)
             setOutputMode(mode);
         });
     }
-    menu.addSeparator();
 
-    // -- Sample Layers (exclusive, synced with KisSelectionOptions) ---------
+    // -- Source & Invert -----------------------------------------------------
+    menu.addSection(i18n("Source"));
     QActionGroup *layerGroup = new QActionGroup(&menu);
     layerGroup->setExclusive(true);
     QAction *currentLayerAct = menu.addAction(i18n("Current Layer"));
@@ -995,10 +1151,8 @@ void KisToolRemoveBg::showToolBoxMenu(const QPoint &pos)
             selOpts->setReferenceLayers(KisSelectionOptions::AllLayers);
         }
     });
-    menu.addSeparator();
 
-    // -- Invert (checkable, synced with the option-widget checkbox) ---------
-    QAction *invertAct = menu.addAction(i18n("Invert"));
+    QAction *invertAct = menu.addAction(i18n("Invert Mask"));
     invertAct->setCheckable(true);
     invertAct->setChecked(m_invert);
     connect(invertAct, &QAction::toggled, this, [this](bool on) {
@@ -1008,25 +1162,21 @@ void KisToolRemoveBg::showToolBoxMenu(const QPoint &pos)
         }
     });
 
-    // -- Server connection ---------------------------------------------------
-    menu.addSeparator();
-    QAction *connAct = menu.addAction(m_connState == ConnState::Connected
-                                          ? i18n("Server: Connected")
-                                          : i18n("Server: Disconnected"));
-    connAct->setEnabled(false);
-    QAction *serverUrlAct = menu.addAction(i18n("ComfyUI Server URL..."));
+    // -- Server & Dock -------------------------------------------------------
+    menu.addSection(i18n("Server"));
+    QMenu *serverMenu = menu.addMenu(m_connState == ConnState::Connected
+                                         ? i18n("ComfyUI: Connected")
+                                         : i18n("ComfyUI: Disconnected"));
+    QAction *serverUrlAct = serverMenu->addAction(i18n("Server URL..."));
     connect(serverUrlAct, &QAction::triggered,
             this, &KisToolRemoveBg::configureServerUrl);
-    QAction *testAct = menu.addAction(i18n("Test Connection"));
+    QAction *testAct = serverMenu->addAction(i18n("Test Connection"));
     connect(testAct, &QAction::triggered,
             this, &KisToolRemoveBg::checkServerHealth);
-
-    // -- Run Full Image / Free VRAM / Show Tool Options --------------------
-    QAction *runAct = menu.addAction(i18n("Run Full Image"));
-    connect(runAct, &QAction::triggered, this, &KisToolRemoveBg::runFullImage);
-    QAction *freeAct = menu.addAction(i18n("Free VRAM"));
+    serverMenu->addSeparator();
+    QAction *freeAct = serverMenu->addAction(i18n("Free VRAM"));
     connect(freeAct, &QAction::triggered, this, &KisToolRemoveBg::freeVram);
-    menu.addSeparator();
+
     QAction *showAct = menu.addAction(i18n("Show Tool Options"));
     connect(showAct, &QAction::triggered, this, [this]() {
         KisCanvas2 *kisCanvas = qobject_cast<KisCanvas2 *>(canvas());
@@ -1140,11 +1290,11 @@ QWidget *KisToolRemoveBg::createOptionWidget()
     modelRow->addWidget(m_modelCombo, 1);
     layout->addLayout(modelRow);
 
-    // Output mode buttons (Mask / Selection / Erase), checkable + exclusive.
+    // Output mode buttons (Mask / New Layer / Selection / Erase), checkable + exclusive.
     QHBoxLayout *modeRow = new QHBoxLayout;
     modeRow->setSpacing(3);
-    const QString modeNames[3] = { i18n("Mask"), i18n("Selection"), i18n("Erase") };
-    for (int i = 0; i < 3; ++i) {
+    const QString modeNames[4] = { i18n("Mask"), i18n("New Layer"), i18n("Selection"), i18n("Erase") };
+    for (int i = 0; i < 4; ++i) {
         QToolButton *button = new QToolButton(bgWidget);
         button->setText(modeNames[i]);
         button->setCheckable(true);

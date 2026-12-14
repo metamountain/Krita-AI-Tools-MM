@@ -40,6 +40,7 @@ One-click high-resolution cutout and true 8-bit soft alpha matting directly on t
 | --- | --- |
 | **Left-click** (or **Run Full Image**) | Removes background across the full canvas / active layer |
 | **Left-click, hold & drag** (≥ 6 px) | Runs background removal only inside the dragged box |
+| **Active Krita selection present** | Region criterion: the run is cropped to `selectedExactRect()` (the model focuses its full resolution on the selected object) and the returned matte is multiplied by the selection's soft alpha — outside the selection stays fully transparent, feathered edges blend cleanly, and the selection stays active. Exception: **Shift+Add / Alt+Subtract** in Selection output mode select new objects anywhere and ignore the existing selection. |
 | **`Shift` / `Alt` + Click or Drag** | In **Selection** output mode: native Add / Subtract |
 | **Right-click on toolbox icon** | Quick settings popup (Model picker, Output mode, Sample layers, Invert, Run Full Image, Server URL, Connection test, Free VRAM) |
 
@@ -49,10 +50,12 @@ One-click high-resolution cutout and true 8-bit soft alpha matting directly on t
   - **BiRefNet Dynamic** (`BiRefNet_dynamic.safetensors`)
   - **BiRefNet General** (`BiRefNet-general.safetensors`)
   - **RMBG 2.0** (`RMBG-2.0/model.safetensors`)
-- **Three output modes** (all preserve full 8-bit soft alpha and Krita undo):
+- **Four output modes** (all preserve full 8-bit soft alpha and Krita undo, and all share the same invert / grow / feather / anti-alias pipeline):
   - **Transparency Mask** *(default, non-destructive)* — attaches a `KisTransparencyMask` to the active layer so you can refine edges anytime with a brush
+  - **New Layer (Cutout)** — copies the cutout (with its soft alpha applied) to a brand-new `KisPaintLayer` named *Cutout (model)*, inserted directly above the current layer
   - **Selection** — applies directly as Krita's live selection (with native Grow/Shrink, Feather, Anti-Alias)
   - **Erase Background** — multiplies the active layer's alpha channel directly (falls back to Transparency Mask on non-erasable/group layers)
+- **Active-selection workflow:** select the object with **SAM 2.1 Large Select**, set **Feather ≈ 20 px** in the Tool Options (Selections section), then run **Remove Background** with the *New Layer (Cutout)* mode. The run is cropped to the selection, the matte is blended with the feathered selection edges, and the result lands on a new layer — the original layer stays untouched and the selection stays active, so you can immediately switch back and clean up the old object with the same feathered selection.
 
 ---
 
