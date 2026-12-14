@@ -2,9 +2,9 @@
 
 Native C++ **SAM 2.1 Large Select** and **Remove Background (BiRefNet / RMBG-2.0)** tools for **Krita 6.0.5 (Windows)**, powered by your existing **ComfyUI** server as the GPU inference backend.
 
-![Krita AI Tools MM — Live SAM 2.1 Select & BiRefNet Soft-Alpha Cutout Demo](docs/assets/demo.gif)
+![Krita AI Tools MM — Live BiRefNet 8-Bit Soft-Alpha Hair Cutout Demo](docs/assets/demo.gif)
 
-*Live Krita 6.0.5 demo (2.5× speed): BiRefNet soft-alpha hair cutout + SAM 2.1 Large object selection with native Krita options.*
+*Live Krita 6.0.5 demo (1.5× speed): one-click BiRefNet HR (2K) 8-bit soft-alpha cutout with close-up hair/curls zoom.*
 
 > **Important — Who This Is For (Read Before Installing)**
 >
