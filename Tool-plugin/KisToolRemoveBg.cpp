@@ -26,6 +26,7 @@
 #include <kis_image.h>
 #include <kis_node.h>
 #include <kis_node_commands_adapter.h>
+#include <kis_node_manager.h>
 #include <kis_paint_device.h>
 #include <kis_paint_layer.h>
 #include <kis_painter.h>
@@ -64,6 +65,8 @@
 #include <QVariant>
 #include <QVBoxLayout>
 #include <QWidget>
+
+#include <memory>
 
 namespace {
 
@@ -977,14 +980,39 @@ void KisToolRemoveBg::applyNewLayer(KisPixelSelectionSP selection,
     }
 
     // Insert the new layer directly above the current node (or its nearest
-    // layer ancestor), inside the same parent group.
-    KisNodeSP anchor = currentNode();
+    // layer ancestor), inside the same parent group, while keeping the user's
+    // active layer selected (so they can immediately keep working on the
+    // original layer without switching back).
+    const KisNodeSP originalNode = currentNode();
+    KisNodeSP anchor = originalNode;
     while (anchor && !qobject_cast<KisLayer *>(anchor.data())) {
         anchor = anchor->parent();
     }
     KisNodeSP parentGroup = (anchor && anchor->parent())
                                 ? anchor->parent()
                                 : KisNodeSP(image->root());
+    if (originalNode) {
+        QPointer<KisViewManager> viewManager(kisCanvas->viewManager());
+        KisNodeWSP restoreNode(originalNode);
+        KisNodeWSP addedNode(newLayer);
+        auto conn = std::make_shared<QMetaObject::Connection>();
+        *conn = connect(image.data(), &KisImage::sigNodeAddedAsync, this,
+                        [viewManager, restoreNode, addedNode, conn](KisNodeSP node) {
+                            if (node != KisNodeSP(addedNode)) {
+                                return;
+                            }
+                            QObject::disconnect(*conn);
+                            if (!viewManager) {
+                                return;
+                            }
+                            QTimer::singleShot(0, viewManager.data(), [viewManager, restoreNode]() {
+                                const KisNodeSP target = restoreNode;
+                                if (viewManager && viewManager->nodeManager() && target && target->parent()) {
+                                    viewManager->nodeManager()->slotNonUiActivatedNode(target);
+                                }
+                            });
+                        });
+    }
     KisNodeCommandsAdapter adapter(kisCanvas->viewManager());
     adapter.addNodeAsync(newLayer, parentGroup, anchor);
 
