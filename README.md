@@ -90,21 +90,23 @@ Only one RMBG model is held on GPU at a time; both SAM 2.1 and RMBG auto-unload 
 
 ## Installation
 
-### 1. ComfyUI Backend
+Super simple 2-step setup — no manual `%APPDATA%` copying needed:
+
+### 1. ComfyUI Backend (1-Click via ComfyUI-Manager)
 
 **Prerequisites**
 - A running [ComfyUI](https://github.com/comfyanonymous/ComfyUI) installation.
 - For **SAM 2.1 Select**: `sam2` installed in ComfyUI's Python environment + `sam2.1_hiera_large-fp16.safetensors` in `ComfyUI/models/sam2/`.
 - For **Remove BG**: local BiRefNet / RMBG-2.0 checkpoints and model scripts under `ComfyUI/models/RMBG/BiRefNet/` and/or `ComfyUI/models/RMBG/RMBG-2.0/` (the standard layout used by `comfyui-rmbg`).
 
-**Steps**
-1. Copy (or junction/symlink) `comfyui_sam2_interactive/` into `ComfyUI/custom_nodes/comfyui_sam2_interactive/`.
-2. Restart ComfyUI. You should see `[comfyui_sam2_interactive] Registered /sam2_interactive/* and /rmbg/* routes` in the ComfyUI log.
+**Install**
+1. Open **ComfyUI-Manager → Install via Git URL**, paste `https://github.com/metamountain/Krita-AI-Tools-MM`, and restart ComfyUI *(or run `git clone https://github.com/metamountain/Krita-AI-Tools-MM` inside `ComfyUI/custom_nodes/`)*.
+2. On startup, the ComfyUI log prints: `[comfyui_sam2_interactive] Registered /sam2_interactive/* and /rmbg/* routes`.
 
-### 2. Krita 6.0.5 Plugin (Windows x64)
+### 2. Krita 6.0.5 Plugin (1-Click ZIP Import, Windows x64)
 
-1. Copy `plugin/sam2_select/` and `plugin/sam2_select.desktop` into `%APPDATA%\krita\pykrita\`.
-2. Restart Krita and enable **AI Tools MM (SAM 2.1 Select & Remove BG)** under *Settings → Configure Krita → Python Plugin Manager*, then restart Krita once more.
+1. Download **`Krita-AI-Tools-MM-v1.0.0-krita6.0.5-win64.zip`** from the **[Latest Release](https://github.com/metamountain/Krita-AI-Tools-MM/releases/latest)**.
+2. In Krita, open **Tools → Scripts → Import Python Plugin from File…**, select the downloaded `.zip`, confirm enabling **AI Tools MM (SAM 2.1 Select & Remove BG)**, and restart Krita.
 3. Both tools appear at the bottom of the **Selections** section in the toolbox.
 
 *Note: The bundled `kritatoolsamselect.dll` is compiled specifically for **Krita 6.0.5 (Windows x64, Qt 6.11.3)** and verifies Krita's version before loading.*
