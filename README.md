@@ -2,6 +2,10 @@
 
 Native C++ **SAM 2.1 Large Select** and **Remove Background (BiRefNet / RMBG-2.0)** tools for **Krita 6.0.5 (Windows)**, powered by your existing **ComfyUI** server as the GPU inference backend.
 
+![Krita AI Tools MM — Live SAM 2.1 Select & BiRefNet Soft-Alpha Cutout Demo](docs/assets/demo.gif)
+
+*Live Krita 6.0.5 demo (2.5× speed): BiRefNet soft-alpha hair cutout + SAM 2.1 Large object selection with native Krita options.*
+
 > **Important — Who This Is For (Read Before Installing)**
 >
 > This plugin is built for **Krita power users who already run a [ComfyUI](https://github.com/comfyanonymous/ComfyUI) server** (locally or over LAN — e.g. alongside Acly's [`krita-ai-diffusion`](https://github.com/Acly/krita-ai-diffusion)) with SAM 2.1 and/or BiRefNet / RMBG-2.0 weights on disk.
@@ -114,6 +118,7 @@ Huge, heartfelt thanks to the developers and open-source communities whose work 
 - **ZhengPeng7 & contributors** — for [BiRefNet](https://github.com/ZhengPeng7/BiRefNet) (HR, Dynamic, General, and Matting checkpoints).
 - **BRIA AI** — for RMBG-2.0.
 - **comfyanonymous & the [ComfyUI](https://github.com/comfyanonymous/ComfyUI) community** — for the extensible GPU inference server and custom-node ecosystem (including `comfyui-rmbg`).
+- **Demo reference inspiration:** AI-reimagined portrait used in the demo recording inspired by [Design Scene — Saint Laurent Winter 2021](https://www.designscene.net/2021/10/saint-laurent-winter-2021.html).
 
 ## License
 
