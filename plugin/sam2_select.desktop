@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Service
+ServiceTypes=Krita/PythonPlugin
+X-KDE-Library=sam2_select
+X-Python-2-Compatible=false
+Name=SAM 2.1 Large Select
+Comment=Interactive SAM 2.1 Large object selection via ComfyUI
