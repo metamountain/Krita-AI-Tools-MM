@@ -19,6 +19,7 @@ class QCheckBox;
 class QLabel;
 class QNetworkAccessManager;
 class QNetworkReply;
+class QProgressBar;
 class QSpinBox;
 class QToolButton;
 class QWidget;
@@ -83,13 +84,15 @@ private:
     enum class SourceMode { Merged, Layer };
     enum class ApplyMode { Replace, Add, Subtract, Intersect };
     enum class RequestKind { None, SetImage, Predict, Unload };
+    enum class DragOp { Normal, ShiftAdd, AltSubtract };
 
     // -- prompts ------------------------------------------------------------
+    bool widgetPosToPixel(const QPointF &widgetPos, QPointF &pixelOut);
     void addPromptPoint(const QPointF &pixelPoint, bool positive, bool replaceExisting = false);
-    void addPromptAtWidgetPos(const QPoint &widgetPos, bool positive);
+    void addPromptAtWidgetPos(const QPointF &widgetPos, bool positive);
     void popLastPrompt();
     void clearPrompts();
-    void startRubberBand(const QPointF &pixelPoint, bool additive);
+    void startRubberBand(const QPointF &pixelPoint, DragOp op);
     void updateRubberBand(const QPointF &pixelPoint);
     void finishRubberBand(const QPointF &pixelPoint);
 
@@ -110,8 +113,10 @@ private:
     void applyCandidate(int index);
     void updateCanvas();
 
-    // -- option widget ----------------------------------------------------------
+    // -- option widget & feedback -----------------------------------------------
     void setStatusText(const QString &text);
+    void setBusy(bool busy);
+    void showToast(const QString &text, int timeoutMs = 2500);
     void refreshCandidateButtons();
     void reapplyActiveCandidate();
 
@@ -133,11 +138,16 @@ private:
 
     // Live click-or-drag gesture: short click -> point, hold-and-drag -> box.
     bool m_dragging {false};
-    bool m_dragAdditive {false};
+    bool m_filterDragging {false};
+    DragOp m_dragOp {DragOp::Normal};
     bool m_dragExceededThreshold {false};
     QPointF m_dragStart;
     QRectF m_dragRect;
     QRectF m_rubberViewRect; // view-space area to repaint on rubber-band moves
+
+    // Per-gesture boolean override for Shift+drag (Add) and Alt+drag (Subtract).
+    bool m_overrideApplyMode {false};
+    ApplyMode m_overrideApplyValue {ApplyMode::Replace};
 
     // Cached SAM 2.1 candidates from the last predict response.
     QVector<QImage> m_masks;   // Format_Grayscale8, image-bounds sized
@@ -153,6 +163,7 @@ private:
 
     QWidget *m_optionWidget {nullptr};
     QLabel *m_statusLabel {nullptr};
+    QProgressBar *m_progressBar {nullptr};
     QToolButton *m_candidateButtons[3] {nullptr, nullptr, nullptr};
     QToolButton *m_applyModeButtons[4] {nullptr, nullptr, nullptr, nullptr};
     QToolButton *m_sourceModeButtons[2] {nullptr, nullptr};

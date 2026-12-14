@@ -13,6 +13,7 @@
 #include <KoViewConverter.h>
 
 #include <KisSelectionTags.h>
+#include <KisViewManager.h>
 #include <kis_canvas2.h>
 #include <kis_coordinates_converter.h>
 #include <kis_cursor.h>
@@ -28,6 +29,7 @@
 #include <QCheckBox>
 #include <QFile>
 #include <QHBoxLayout>
+#include <QIcon>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -38,6 +40,7 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QProgressBar>
 #include <QSpinBox>
 #include <QTabletEvent>
 #include <QToolButton>
@@ -67,9 +70,9 @@ void drawMarker(QPainter &gc, const QPointF &center, bool positive)
     }
 }
 
-void drawPromptBox(QPainter &gc, const QRectF &viewRect)
+void drawPromptBox(QPainter &gc, const QRectF &viewRect, const QColor &color = QColor(0, 190, 255))
 {
-    gc.setPen(QPen(QColor(0, 190, 255), 2.0, Qt::DashLine));
+    gc.setPen(QPen(color, 2.0, Qt::DashLine));
     gc.setBrush(Qt::NoBrush);
     gc.drawRect(viewRect);
 }
@@ -114,8 +117,10 @@ void KisToolSamSelect::deactivate()
     // the reply against m_activeReply and ignores (then deletes) stale replies.
     cancelActiveRequest();
     m_dragging = false;
+    m_filterDragging = false;
     m_dragExceededThreshold = false;
     m_rubberViewRect = QRectF();
+    setBusy(false);
     updateCanvas();
     KisTool::deactivate();
 }
@@ -128,6 +133,7 @@ void KisToolSamSelect::cancelActiveRequest()
     m_activeReply = nullptr;
     m_activeRequest = RequestKind::None;
     m_predictDirty = false;
+    setBusy(false);
 }
 
 // ---------------------------------------------------------------------------
@@ -145,7 +151,11 @@ void KisToolSamSelect::paint(QPainter &gc, const KoViewConverter &converter)
         }
     }
     if (m_dragging && m_dragExceededThreshold) {
-        drawPromptBox(gc, pixelToView(m_dragRect));
+        const QColor boxColor = (m_dragOp == DragOp::AltSubtract)
+                                    ? QColor(231, 76, 60)
+                                    : (m_dragOp == DragOp::ShiftAdd ? QColor(46, 204, 113)
+                                                                    : QColor(0, 190, 255));
+        drawPromptBox(gc, pixelToView(m_dragRect), boxColor);
     }
 }
 
@@ -157,17 +167,15 @@ void KisToolSamSelect::beginPrimaryAction(KoPointerEvent *event)
 {
     const QPointF pixelPoint = convertToPixelCoord(event);
     if (event->button() == Qt::RightButton) {
-        // Safety net: the priority event filter usually consumes right
-        // clicks before they get here.
         addPromptPoint(pixelPoint, false, false);
         return;
     }
     if (event->modifiers() & Qt::AltModifier) {
-        addPromptPoint(pixelPoint, false, false);
+        startRubberBand(pixelPoint, DragOp::AltSubtract);
         return;
     }
-    const bool additive = (event->modifiers() & Qt::ShiftModifier) != 0;
-    startRubberBand(pixelPoint, additive);
+    const DragOp op = (event->modifiers() & Qt::ShiftModifier) ? DragOp::ShiftAdd : DragOp::Normal;
+    startRubberBand(pixelPoint, op);
 }
 
 void KisToolSamSelect::continuePrimaryAction(KoPointerEvent *event)
@@ -189,14 +197,11 @@ void KisToolSamSelect::endPrimaryAction(KoPointerEvent *event)
 void KisToolSamSelect::beginAlternateAction(KoPointerEvent *event, AlternateAction action)
 {
     if (action == ChangeSize) {
-        // Shift+left click/drag arrives here via Krita's "Change Primary
-        // Setting" binding: expand current selection (+ point or additive box).
-        startRubberBand(convertToPixelCoord(event), true);
+        startRubberBand(convertToPixelCoord(event), DragOp::ShiftAdd);
         return;
     }
     if (action == SampleFgImage) {
-        // Ctrl+left click/drag: additive box/point.
-        startRubberBand(convertToPixelCoord(event), true);
+        startRubberBand(convertToPixelCoord(event), DragOp::ShiftAdd);
         return;
     }
     KisTool::beginAlternateAction(event, action);
@@ -223,18 +228,87 @@ void KisToolSamSelect::endAlternateAction(KoPointerEvent *event, AlternateAction
 bool KisToolSamSelect::eventFilter(QObject *obj, QEvent *event)
 {
     Q_UNUSED(obj);
-    if (event->type() == QEvent::MouseButtonPress ||
-        event->type() == QEvent::MouseButtonDblClick) {
-        QMouseEvent *mouseEvent = static_cast<QMouseEvent *>(event);
-        if (mouseEvent->button() == Qt::RightButton) {
-            addPromptAtWidgetPos(mouseEvent->position().toPoint(), false);
+    const QEvent::Type type = event->type();
+
+    // Continue / finish a Shift+Left or Alt+Left gesture captured below.
+    if (m_filterDragging) {
+        if (type == QEvent::MouseMove) {
+            const QMouseEvent *me = static_cast<QMouseEvent *>(event);
+            QPointF px;
+            if (widgetPosToPixel(me->position(), px)) {
+                updateRubberBand(px);
+            }
             return true;
         }
-    } else if (event->type() == QEvent::TabletPress) {
-        QTabletEvent *tabletEvent = static_cast<QTabletEvent *>(event);
-        if (tabletEvent->button() == Qt::RightButton) {
-            addPromptAtWidgetPos(tabletEvent->position().toPoint(), false);
+        if (type == QEvent::TabletMove) {
+            const QTabletEvent *te = static_cast<QTabletEvent *>(event);
+            QPointF px;
+            if (widgetPosToPixel(te->position(), px)) {
+                updateRubberBand(px);
+            }
             return true;
+        }
+        if (type == QEvent::MouseButtonRelease) {
+            const QMouseEvent *me = static_cast<QMouseEvent *>(event);
+            if (me->button() == Qt::LeftButton) {
+                m_filterDragging = false;
+                QPointF px;
+                if (widgetPosToPixel(me->position(), px)) {
+                    finishRubberBand(px);
+                }
+                return true;
+            }
+        }
+        if (type == QEvent::TabletRelease) {
+            const QTabletEvent *te = static_cast<QTabletEvent *>(event);
+            m_filterDragging = false;
+            QPointF px;
+            if (widgetPosToPixel(te->position(), px)) {
+                finishRubberBand(px);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    // Intercept Right-click (subtract point) and Shift/Alt+Left (expand/shrink
+    // click or boolean add/subtract box) BEFORE Krita's default canvas shortcuts
+    // (Popup Palette / Change Primary Setting) can steal them.
+    if (type == QEvent::MouseButtonPress || type == QEvent::MouseButtonDblClick) {
+        const QMouseEvent *me = static_cast<QMouseEvent *>(event);
+        if (me->button() == Qt::RightButton) {
+            addPromptAtWidgetPos(me->position(), false);
+            return true;
+        }
+        if (me->button() == Qt::LeftButton && !(me->modifiers() & Qt::ControlModifier)) {
+            const bool shift = (me->modifiers() & Qt::ShiftModifier) != 0;
+            const bool alt = (me->modifiers() & Qt::AltModifier) != 0;
+            if (shift || alt) {
+                QPointF px;
+                if (widgetPosToPixel(me->position(), px)) {
+                    m_filterDragging = true;
+                    startRubberBand(px, alt ? DragOp::AltSubtract : DragOp::ShiftAdd);
+                    return true;
+                }
+            }
+        }
+    } else if (type == QEvent::TabletPress) {
+        const QTabletEvent *te = static_cast<QTabletEvent *>(event);
+        if (te->button() == Qt::RightButton) {
+            addPromptAtWidgetPos(te->position(), false);
+            return true;
+        }
+        if (te->button() == Qt::LeftButton && !(te->modifiers() & Qt::ControlModifier)) {
+            const bool shift = (te->modifiers() & Qt::ShiftModifier) != 0;
+            const bool alt = (te->modifiers() & Qt::AltModifier) != 0;
+            if (shift || alt) {
+                QPointF px;
+                if (widgetPosToPixel(te->position(), px)) {
+                    m_filterDragging = true;
+                    startRubberBand(px, alt ? DragOp::AltSubtract : DragOp::ShiftAdd);
+                    return true;
+                }
+            }
         }
     }
     return false;
@@ -289,8 +363,20 @@ void KisToolSamSelect::keyPressEvent(QKeyEvent *event)
 // Prompt handling
 // ---------------------------------------------------------------------------
 
+bool KisToolSamSelect::widgetPosToPixel(const QPointF &widgetPos, QPointF &pixelOut)
+{
+    KisCanvas2 *kisCanvas = qobject_cast<KisCanvas2 *>(canvas());
+    if (!kisCanvas) {
+        return false;
+    }
+    const QPointF docPoint = kisCanvas->coordinatesConverter()->widgetToDocument(widgetPos);
+    pixelOut = convertToPixelCoord(docPoint);
+    return true;
+}
+
 void KisToolSamSelect::addPromptPoint(const QPointF &pixelPoint, bool positive, bool replaceExisting)
 {
+    m_overrideApplyMode = false;
     if (replaceExisting && !m_prompts.isEmpty()) {
         m_prompts.clear();
         updateCanvas();
@@ -304,14 +390,12 @@ void KisToolSamSelect::addPromptPoint(const QPointF &pixelPoint, bool positive, 
     schedulePredict();
 }
 
-void KisToolSamSelect::addPromptAtWidgetPos(const QPoint &widgetPos, bool positive)
+void KisToolSamSelect::addPromptAtWidgetPos(const QPointF &widgetPos, bool positive)
 {
-    KisCanvas2 *kisCanvas = qobject_cast<KisCanvas2 *>(canvas());
-    if (!kisCanvas) {
-        return;
+    QPointF px;
+    if (widgetPosToPixel(widgetPos, px)) {
+        addPromptPoint(px, positive, false);
     }
-    const QPointF docPoint = kisCanvas->coordinatesConverter()->widgetToDocument(QPointF(widgetPos));
-    addPromptPoint(convertToPixelCoord(docPoint), positive, false);
 }
 
 void KisToolSamSelect::popLastPrompt()
@@ -336,15 +420,17 @@ void KisToolSamSelect::clearPrompts()
     }
     m_prompts.clear();
     m_dragging = false;
+    m_filterDragging = false;
     m_dragExceededThreshold = false;
+    m_overrideApplyMode = false;
     m_rubberViewRect = QRectF();
     updateCanvas();
 }
 
-void KisToolSamSelect::startRubberBand(const QPointF &pixelPoint, bool additive)
+void KisToolSamSelect::startRubberBand(const QPointF &pixelPoint, DragOp op)
 {
     m_dragging = true;
-    m_dragAdditive = additive;
+    m_dragOp = op;
     m_dragExceededThreshold = false;
     m_dragStart = pixelPoint;
     m_dragRect = QRectF(pixelPoint, QSizeF(0, 0));
@@ -370,7 +456,7 @@ void KisToolSamSelect::updateRubberBand(const QPointF &pixelPoint)
 void KisToolSamSelect::finishRubberBand(const QPointF &pixelPoint)
 {
     const bool wasBox = m_dragExceededThreshold;
-    const bool additive = m_dragAdditive;
+    const DragOp op = m_dragOp;
     m_dragging = false;
     m_dragExceededThreshold = false;
     if (!m_rubberViewRect.isEmpty()) {
@@ -379,15 +465,31 @@ void KisToolSamSelect::finishRubberBand(const QPointF &pixelPoint)
     }
 
     if (!wasBox) {
-        // Plain click -> immediate new selection; Shift+click -> expand (+).
-        addPromptPoint(m_dragStart, true, !additive);
+        if (op == DragOp::AltSubtract) {
+            // Alt+click -> shrink/subtract with negative point.
+            addPromptPoint(m_dragStart, false, false);
+        } else if (op == DragOp::ShiftAdd) {
+            // Shift+click -> expand with positive point.
+            addPromptPoint(m_dragStart, true, false);
+        } else {
+            // Plain click -> immediate new selection.
+            addPromptPoint(m_dragStart, true, true);
+        }
         return;
     }
 
+    // Hold-and-drag box: plain replaces, Shift+drag boolean-adds, Alt+drag boolean-subtracts.
     const QRectF rect = QRectF(m_dragStart, pixelPoint).normalized();
-    if (!additive && !m_prompts.isEmpty()) {
-        m_prompts.clear();
-        updateCanvas();
+    m_prompts.clear();
+    updateCanvas();
+    if (op == DragOp::ShiftAdd) {
+        m_overrideApplyMode = true;
+        m_overrideApplyValue = ApplyMode::Add;
+    } else if (op == DragOp::AltSubtract) {
+        m_overrideApplyMode = true;
+        m_overrideApplyValue = ApplyMode::Subtract;
+    } else {
+        m_overrideApplyMode = false;
     }
     Prompt prompt;
     prompt.kind = Prompt::Box;
@@ -489,7 +591,9 @@ void KisToolSamSelect::startSetImage()
     m_activeReply = m_nam->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
     connect(m_activeReply, &QNetworkReply::finished,
             this, &KisToolSamSelect::handleSetImageReply);
+    setBusy(true);
     setStatusText(i18n("Encoding image..."));
+    showToast(i18n("SAM 2.1: encoding canvas..."), 2000);
 }
 
 void KisToolSamSelect::schedulePredict()
@@ -552,6 +656,7 @@ void KisToolSamSelect::sendPredict()
     m_activeReply = m_nam->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
     connect(m_activeReply, &QNetworkReply::finished,
             this, &KisToolSamSelect::handlePredictReply);
+    setBusy(true);
     setStatusText(i18n("SAM 2.1 predicting..."));
 }
 
@@ -565,6 +670,7 @@ void KisToolSamSelect::freeVram()
     m_activeReply = m_nam->post(request, QByteArray());
     connect(m_activeReply, &QNetworkReply::finished,
             this, &KisToolSamSelect::handleUnloadReply);
+    setBusy(true);
     setStatusText(i18n("Freeing VRAM..."));
 }
 
@@ -581,25 +687,38 @@ void KisToolSamSelect::handleSetImageReply()
     m_activeReply = nullptr;
     m_activeRequest = RequestKind::None;
 
-    if (reply->error() != QNetworkReply::NoError) {
-        setStatusText(i18n("Cannot reach ComfyUI: %1").arg(reply->errorString()));
-        reply->deleteLater();
+    const int httpStatus =
+        reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    const QNetworkReply::NetworkError err = reply->error();
+    const QString errText = reply->errorString();
+    const QByteArray payload = reply->readAll();
+    reply->deleteLater();
+
+    if (err != QNetworkReply::NoError) {
+        setBusy(false);
+        const QString msg = (httpStatus == 404)
+                                ? i18n("SAM 2.1: restart ComfyUI (route 404)")
+                                : i18n("SAM 2.1: ComfyUI unreachable (%1)").arg(errText);
+        setStatusText(msg);
+        showToast(msg, 4500);
         return;
     }
-    const QJsonObject object = QJsonDocument::fromJson(reply->readAll()).object();
-    reply->deleteLater();
+    const QJsonObject object = QJsonDocument::fromJson(payload).object();
 
     m_sessionId = object.value(QStringLiteral("session_id")).toString();
     m_encodedBounds = m_pendingBounds;
     m_encodedSource = m_pendingSource;
     if (m_sessionId.isEmpty()) {
+        setBusy(false);
         setStatusText(i18n("ComfyUI returned no session id"));
+        showToast(i18n("SAM 2.1: invalid server response"), 3500);
         return;
     }
     if (m_predictDirty) {
         m_predictDirty = false;
         sendPredict();
     } else {
+        setBusy(false);
         setStatusText(i18n("Ready"));
     }
 }
@@ -631,7 +750,10 @@ void KisToolSamSelect::handlePredictReply()
             schedulePredict();
             return;
         }
-        setStatusText(i18n("ComfyUI error: %1").arg(errorText));
+        setBusy(false);
+        const QString msg = i18n("ComfyUI error: %1").arg(errorText);
+        setStatusText(msg);
+        showToast(msg, 4000);
         return;
     }
 
@@ -652,6 +774,7 @@ void KisToolSamSelect::handlePredictReply()
         }
     }
     if (m_masks.isEmpty()) {
+        setBusy(false);
         setStatusText(i18n("SAM 2.1 returned no masks"));
         return;
     }
@@ -674,6 +797,8 @@ void KisToolSamSelect::handlePredictReply()
     if (m_predictDirty) {
         m_predictDirty = false;
         sendPredict();
+    } else {
+        setBusy(false);
     }
 }
 
@@ -689,12 +814,14 @@ void KisToolSamSelect::handleUnloadReply()
     }
     m_activeReply = nullptr;
     m_activeRequest = RequestKind::None;
+    setBusy(false);
     const bool ok = reply->error() == QNetworkReply::NoError;
     const QString errorText = reply->errorString();
     reply->deleteLater();
     if (ok) {
         m_sessionId.clear();
         setStatusText(i18n("VRAM freed"));
+        showToast(i18n("SAM 2.1: VRAM freed"), 2000);
     } else {
         setStatusText(i18n("Free VRAM failed: %1").arg(errorText));
     }
@@ -751,8 +878,9 @@ void KisToolSamSelect::applyCandidate(int index)
         return;
     }
     KisSelectionToolHelper helper(kisCanvas, kundo2_i18n("SAM 2.1 Select"));
+    const ApplyMode effectiveMode = m_overrideApplyMode ? m_overrideApplyValue : m_applyMode;
     SelectionAction action = SELECTION_REPLACE;
-    switch (m_applyMode) {
+    switch (effectiveMode) {
     case ApplyMode::Add:       action = SELECTION_ADD;       break;
     case ApplyMode::Subtract:  action = SELECTION_SUBTRACT;  break;
     case ApplyMode::Intersect: action = SELECTION_INTERSECT; break;
@@ -889,6 +1017,13 @@ QWidget *KisToolSamSelect::createOptionWidget()
     m_statusLabel->setWordWrap(false);
     layout->addWidget(m_statusLabel);
 
+    m_progressBar = new QProgressBar(widget);
+    m_progressBar->setRange(0, 0);
+    m_progressBar->setTextVisible(false);
+    m_progressBar->setFixedHeight(6);
+    m_progressBar->setVisible(false);
+    layout->addWidget(m_progressBar);
+
     layout->addStretch(1);
     m_optionWidget = widget;
     return widget;
@@ -898,6 +1033,23 @@ void KisToolSamSelect::setStatusText(const QString &text)
 {
     if (m_statusLabel) {
         m_statusLabel->setText(text);
+    }
+}
+
+void KisToolSamSelect::setBusy(bool busy)
+{
+    useCursor(busy ? KisCursor::waitCursor() : KisCursor::crossCursor());
+    if (m_progressBar) {
+        m_progressBar->setVisible(busy);
+    }
+}
+
+void KisToolSamSelect::showToast(const QString &text, int timeoutMs)
+{
+    if (KisCanvas2 *kisCanvas = qobject_cast<KisCanvas2 *>(canvas())) {
+        if (kisCanvas->viewManager()) {
+            kisCanvas->viewManager()->showFloatingMessage(text, QIcon(), timeoutMs);
+        }
     }
 }
 
