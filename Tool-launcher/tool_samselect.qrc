@@ -1,0 +1,12 @@
+<!DOCTYPE RCC>
+<!--
+  SAM 2.1 Large Select toolbox icon. Derived from
+  plugin/sam2_select/sam2_select.svg (dashed selection frame + target),
+  recolored to Krita's toolbox palette for the dark/light UI themes.
+-->
+<RCC version="1.0">
+    <qresource prefix="/pics">
+        <file>dark_sam2_select.svg</file>
+        <file>light_sam2_select.svg</file>
+    </qresource>
+</RCC>

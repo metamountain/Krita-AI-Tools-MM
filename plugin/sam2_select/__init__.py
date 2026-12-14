@@ -5,6 +5,9 @@ Registers:
     Tools > Scripts (pin-able to any toolbar, keyboard-shortcut capable).
   * ``Sam2SelectDocker`` - compact right-side docker with a big launch button,
     a source selector and a "Free VRAM" button.
+  * a native toolbox launcher tool (Windows + Krita 6.0.5 only, via
+    ``lib/kritatoolsamselect.dll``): a "SAM 2.1 Large Select" button at the
+    end of the toolbox Selections section that opens this dialog.
 
 All Krita bridge helpers (``_capture_image``, ``_apply_result``) live here;
 the dialog itself is Krita-independent (see ``dialog.py``).
@@ -12,9 +15,13 @@ the dialog itself is Krita-independent (see ``dialog.py``).
 
 from __future__ import annotations
 
+import ctypes
+import hashlib
 import os
 import struct
+import sys
 import threading
+from pathlib import Path
 
 try:
     from krita import (
@@ -277,6 +284,128 @@ def _open_dialog(parent=None):
 
 
 # ---------------------------------------------------------------------------
+# Native toolbox launcher (Windows + Krita 6.0.5 only)
+# ---------------------------------------------------------------------------
+
+TOOLBOX_DLL_NAME = "kritatoolsamselect.dll"
+TOOLBOX_SUPPORTED_VERSIONS = ("6.0.5",)
+
+# Keep the loaded DLL alive for the whole session (unloading it would
+# invalidate the C++-side function pointer).
+_toolbox_lib = None
+
+
+def _on_toolbox_activate():
+    """Invoked from C++ when the user picks the toolbox launcher tool.
+
+    Raises an already-open dialog instead of stacking duplicates; otherwise
+    opens a fresh one parented to the active Krita window. Never lets a
+    Python exception escape into C++.
+    """
+    try:
+        if not _KRITA_AVAILABLE:
+            return
+        for dlg in list(_OPEN_DIALOGS):
+            try:
+                if dlg.isVisible():
+                    dlg.raise_()
+                    dlg.activateWindow()
+                    return
+            except RuntimeError:  # C++ side already deleted the widget
+                _OPEN_DIALOGS.discard(dlg)
+        win = Krita.instance().activeWindow()
+        parent = win.qwindow() if win is not None else None
+        _open_dialog(parent)
+    except Exception:  # noqa: BLE001 - must never unwind through C++
+        pass
+
+
+# Module-level strong reference to the callback wrapper: C++ stores the raw
+# function pointer, so Python must never GC this object.
+_TOOLBOX_CB = ctypes.CFUNCTYPE(None)(_on_toolbox_activate)
+
+
+def _shadow_copy_toolbox_dll(lib_file: str) -> Path:
+    """Copy the plugin DLL to a per-content cache file and return its path.
+
+    Windows locks a loaded DLL. Loading from %LOCALAPPDATA% keeps the plugin
+    folder replaceable (plugin updates) and lets stale copies of older DLL
+    versions be cleaned up automatically.
+    """
+    with open(lib_file, "rb") as fh:
+        data = fh.read()
+    digest = hashlib.sha1(data).hexdigest()[:12]
+    cache = Path(os.environ.get("LOCALAPPDATA", os.path.dirname(lib_file))) / "sam2_select"
+    cache.mkdir(parents=True, exist_ok=True)
+    target = cache / f"kritatoolsamselect-{digest}.dll"
+    if not target.exists():
+        tmp = target.with_suffix(".tmp")
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, target)
+    for old in cache.glob("kritatoolsamselect-*.dll"):
+        if old != target:
+            try:
+                old.unlink()
+            except OSError:
+                pass  # still loaded by another Krita instance
+    return target
+
+
+def _load_toolbox_launcher():
+    """Register the native toolbox launcher tool, if possible.
+
+    Only on Windows with Krita 6.0.5 and when lib/kritatoolsamselect.dll is
+    present; every other case falls back silently to the menu action and the
+    docker. Any load error is reported to Krita's log and otherwise ignored.
+    """
+    global _toolbox_lib
+    if sys.platform not in ("win32", "cygwin", "msys"):
+        return
+    if not _KRITA_AVAILABLE:
+        return
+    try:
+        version = Krita.instance().version()
+    except Exception:  # noqa: BLE001 - defensive, see docstring
+        return
+    if not version.startswith(TOOLBOX_SUPPORTED_VERSIONS):
+        return
+    dll_path = os.path.join(HERE, "lib", TOOLBOX_DLL_NAME)
+    if not os.path.isfile(dll_path):
+        return
+    try:
+        load_path = _shadow_copy_toolbox_dll(dll_path)
+    except OSError as exc:
+        print(f"[sam2_select] toolbox launcher: shadow copy failed: {exc}")
+        return
+
+    lib_dir = os.path.dirname(dll_path)
+    exe_dir = str(Path(sys.executable).parent)
+    added_dirs = []
+    prev_path = os.environ.get("PATH", "")
+    try:
+        if hasattr(os, "add_dll_directory"):
+            for d in (lib_dir, exe_dir):
+                try:
+                    added_dirs.append(os.add_dll_directory(d))
+                except OSError:
+                    pass
+        os.environ["PATH"] = os.pathsep.join([lib_dir, exe_dir, prev_path])
+        lib = ctypes.CDLL(str(load_path))
+        lib.load_samselect_plugin(_TOOLBOX_CB)
+        _toolbox_lib = lib
+    except (OSError, AttributeError) as exc:
+        print(f"[sam2_select] toolbox launcher not loaded: {exc}")
+    finally:
+        os.environ["PATH"] = prev_path
+        for handle in added_dirs:
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------------------
 # Extension + Docker
 # ---------------------------------------------------------------------------
 
@@ -366,7 +495,7 @@ if _KRITA_AVAILABLE:
             """Required DockWidget override (canvas change notification)."""
 
     def register():
-        """Register the extension and the docker factory (import time)."""
+        """Register the extension, the docker factory and the toolbox tool."""
         app = Krita.instance()
         app.addExtension(Sam2SelectExtension(app))
         app.addDockWidgetFactory(
@@ -376,5 +505,6 @@ if _KRITA_AVAILABLE:
                 Sam2SelectDocker,
             )
         )
+        _load_toolbox_launcher()
 
     register()
