@@ -37,7 +37,10 @@ One combined click-and-box selection tool — no separate point/box tools, no fl
 - **Native Krita Tool Options (`KisSelectionOptions`):** Replace / Add / Subtract / Intersect, Anti-aliasing, Grow / Shrink, Feather, Reference Layers (All Layers / Current Layer / Color-Labeled), plus the compact **SAM 2.1** section (`1/2/3`, Invert, Free VRAM, Green/Red connection lamp, `Server...`).
 - **Instant repeat clicks:** Canvas image embedding is cached on ComfyUI (and automatically invalidated via `sigImageUpdated` whenever you paint/edit), so repeat clicks answer in **~6–10 ms** on an RTX 4090.
 
-### 2. Remove Background (BiRefNet / RMBG-2.0)
+### 2. Remove Background (BiRefNet / RMBG-2.0) — Author's Favorite
+
+> **Author's Favorite Tool:** Remove BG is the standout workhorse of this pack — true **8-bit soft-alpha matting** (hair, fur, curls, glass, semi-transparent edges) combined with **active-selection cropping** and **`New Layer (Cutout)`** (which isolates your subject on a fresh layer above while keeping your original layer and selection active so you can immediately clean up the background with an edit/inpaint model).
+
 One-click high-resolution cutout and true 8-bit soft alpha matting directly on the Krita canvas:
 
 | Input | Action |
@@ -56,7 +59,7 @@ One-click high-resolution cutout and true 8-bit soft alpha matting directly on t
   - **RMBG 2.0** (`RMBG-2.0/model.safetensors`)
 - **Four output modes** (all preserve full 8-bit soft alpha and Krita undo, and all share the same invert / grow / feather / anti-alias pipeline):
   - **Transparency Mask** *(default, non-destructive)* — attaches a `KisTransparencyMask` to the active layer so you can refine edges anytime with a brush
-  - **New Layer (Cutout)** — copies the cutout (with its soft alpha applied) to a brand-new `KisPaintLayer` named *Cutout (model)*, inserted directly above the current layer
+  - **New Layer (Cutout)** — copies the cutout (with its soft alpha applied) to a brand-new `KisPaintLayer` named *Cutout (model)*, inserted directly above the current layer while keeping your original layer active
   - **Selection** — applies directly as Krita's live selection (with native Grow/Shrink, Feather, Anti-Alias)
   - **Erase Background** — multiplies the active layer's alpha channel directly (falls back to Transparency Mask on non-erasable/group layers)
 - **Active-selection workflow:** select the object with **SAM 2.1 Large Select**, set **Feather ≈ 20 px** in the Tool Options (Selections section), then run **Remove Background** with the *New Layer (Cutout)* mode. The run is cropped to the selection, the matte is blended with the feathered selection edges, and the result lands on a new layer — the original layer stays untouched and the selection stays active, so you can immediately switch back and clean up the old object with the same feathered selection.

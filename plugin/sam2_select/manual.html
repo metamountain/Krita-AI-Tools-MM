@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+  <meta charset="utf-8" />
+  <title>Krita AI Tools MM — Help</title>
+</head>
+<body>
+  <h1>Krita AI Tools MM</h1>
+  <p>
+    Two native C++ selection and cutout tools for <strong>Krita 6.0.5 (Windows)</strong>,
+    backed by your existing <strong>ComfyUI</strong> server over plain HTTP.
+    Both tools live at the bottom of Krita's <em>Selections</em> toolbox section.
+  </p>
+
+  <h2>Remove Background (BiRefNet / RMBG-2.0) — Author's Favorite</h2>
+  <p>
+    <strong>Author's Favorite Tool:</strong> True <strong>8-bit soft-alpha matting</strong>
+    (hair, curls, fur, glass, and delicate semi-transparent edges) paired with
+    <strong>active-selection cropping</strong> and <strong>New Layer (Cutout)</strong> —
+    isolating your subject cleanly onto a new layer above while keeping your original layer
+    and selection active for immediate background cleanup/inpainting.
+  </p>
+  <ul>
+    <li><strong>Left-click on canvas:</strong> Remove background across the full image/layer — or, when a Krita selection is active, crop to the selection and blend the soft matte with the selection edges (outside becomes transparent; the selection stays active).</li>
+    <li><strong>Hold &amp; drag on canvas:</strong> Cut out only the object inside the drawn box (outside becomes transparent).</li>
+    <li><strong>Output modes:</strong> <em>Transparency Mask</em> (default, non-destructive), <em>New Layer (Cutout)</em> (keeps original layer active), <em>Selection</em> (supports Shift=Add / Alt=Subtract), <em>Erase Background</em>.</li>
+    <li><strong>Models (local ComfyUI):</strong> BiRefNet HR (2K), BiRefNet Matting (Hair/Alpha), BiRefNet Dynamic, BiRefNet General, RMBG 2.0.</li>
+    <li><strong>Right-click toolbox icon:</strong> Structured quick-settings menu (Model, Output, Source, Server, Free VRAM).</li>
+  </ul>
+
+  <h2>SAM 2.1 Large Select</h2>
+  <ul>
+    <li><strong>Left-click:</strong> Immediate single-point SAM 2.1 selection.</li>
+    <li><strong>Hold &amp; drag:</strong> Immediate box SAM 2.1 selection (drag outline disappears on release).</li>
+    <li><strong>Shift / Alt / Shift+Alt:</strong> Native Add / Subtract / Intersect.</li>
+    <li><strong>Keys 1 / 2 / 3:</strong> Switch between the 3 cached mask candidates instantly.</li>
+    <li><strong>Right-click toolbox icon:</strong> Quick-settings menu (Mode, Source, Candidates, Server, Free VRAM).</li>
+  </ul>
+
+  <h2>Server Setup</h2>
+  <p>
+    Server URL is stored in <code>%APPDATA%\krita\ai_tools_mm\settings.json</code>
+    (auto-imported from <code>ai_diffusion\settings.json</code> on first run, fallback
+    <code>http://127.0.0.1:8188</code>). Click <strong>Server...</strong> in Tool Options
+    or right-click either toolbox icon to change the URL or check the green/red connection lamp.
+  </p>
+</body>
+</html>

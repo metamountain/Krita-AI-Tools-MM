@@ -2,6 +2,7 @@
 Type=Service
 ServiceTypes=Krita/PythonPlugin
 X-KDE-Library=sam2_select
+X-Krita-Manual=manual.html
 X-Python-2-Compatible=false
 Name=AI Tools MM (SAM 2.1 Select & Remove BG)
 Comment=Native SAM 2.1 Large selection and BiRefNet / RMBG-2.0 background removal tools for Krita 6.0.5 Windows
