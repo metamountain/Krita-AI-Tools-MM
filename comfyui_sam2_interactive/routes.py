@@ -1,12 +1,14 @@
-"""aiohttp routes for the SAM2 interactive segmentation backend.
+"""aiohttp routes for the SAM2 interactive segmentation and RMBG backends.
 
-``register_routes(app_or_routes, engine)`` works with both an
-``aiohttp.web.Application`` and ComfyUI's ``PromptServer.instance.routes``
+``register_routes(app_or_routes, engine, rmbg_engine=None)`` works with both
+an ``aiohttp.web.Application`` and ComfyUI's ``PromptServer.instance.routes``
 (a ``web.RouteTableDef``), so the exact same endpoints can be unit-tested
-with ``aiohttp.test_utils``.
+with ``aiohttp.test_utils``. It registers the ``/sam2_interactive/*`` routes
+and, when an ``rmbg_engine`` is given, the ``/rmbg/*`` routes.
 
 All engine (GPU) calls are offloaded to the default thread pool executor and
-serialized behind an ``asyncio.Lock`` so the event loop never blocks.
+serialized behind an ``asyncio.Lock`` (SAM2) or the engine's own RLock
+(RMBG, via ``asyncio.to_thread``) so the event loop never blocks.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from typing import Any, Optional
 from aiohttp import web
 
 from .engine import InvalidInputError, Sam2Error, SessionNotFoundError
+from .rmbg_engine import InvalidInputError as RmbgInvalidInputError
 
 
 def _json_error(message: str, status: int = 400) -> web.Response:
@@ -40,8 +43,11 @@ def _add_route(target: Any, method: str, path: str, handler) -> None:
         raise TypeError(f"Cannot register routes on {type(target).__name__}")
 
 
-def register_routes(app_or_routes: Any, engine: Any) -> None:
-    """Register /sam2_interactive/* routes on an Application or RouteTableDef."""
+def register_routes(app_or_routes: Any, engine: Any, rmbg_engine: Any = None) -> None:
+    """Register /sam2_interactive/* routes on an Application or RouteTableDef.
+
+    When ``rmbg_engine`` is given, the /rmbg/* routes are registered as well.
+    """
     lock: Optional[asyncio.Lock] = None  # created lazily on the running loop
 
     async def _run_gpu(fn, *args):
@@ -150,3 +156,81 @@ def register_routes(app_or_routes: Any, engine: Any) -> None:
     _add_route(app_or_routes, "POST", "/sam2_interactive/set_image", set_image)
     _add_route(app_or_routes, "POST", "/sam2_interactive/predict", predict)
     _add_route(app_or_routes, "POST", "/sam2_interactive/unload", unload)
+
+    if rmbg_engine is not None:
+        register_rmbg_routes(app_or_routes, rmbg_engine)
+
+
+def register_rmbg_routes(app_or_routes: Any, engine: Any) -> None:
+    """Register /rmbg/* routes (BiRefNet / RMBG-2.0 alpha mattes).
+
+    All GPU work runs in a worker thread via ``asyncio.to_thread`` so the
+    aiohttp event loop stays responsive; the engine serializes concurrent
+    calls with its own lock and keeps at most one model on the GPU.
+    """
+
+    async def models(request: web.Request) -> web.Response:
+        try:
+            return web.json_response(engine.models_payload())
+        except Exception as exc:
+            return _json_error(str(exc), 500)
+
+    async def run(request: web.Request) -> web.Response:
+        # --- query validation ------------------------------------------
+        model_name = request.query.get("model")
+        box: Optional[tuple] = None
+        box_values = {}
+        for key in ("x", "y", "w", "h"):
+            raw = request.query.get(key)
+            if raw is not None:
+                try:
+                    box_values[key] = int(raw)
+                except ValueError:
+                    return _json_error(f"'{key}' must be an integer", 400)
+        if box_values:
+            missing = [k for k in ("x", "y", "w", "h") if k not in box_values]
+            if missing:
+                return _json_error(
+                    "crop box requires all of x, y, w, h (missing: "
+                    + ", ".join(missing)
+                    + ")",
+                    400,
+                )
+            if box_values["w"] <= 0 or box_values["h"] <= 0:
+                return _json_error("crop box 'w' and 'h' must be positive", 400)
+            box = (box_values["x"], box_values["y"], box_values["w"], box_values["h"])
+
+        # --- body --------------------------------------------------------
+        try:
+            data = await request.read()
+        except Exception as exc:
+            return _json_error(f"Could not read request body: {exc}", 400)
+        if not data:
+            return _json_error("Empty request body", 400)
+
+        # --- inference (off the event loop) ------------------------------
+        try:
+            result = await asyncio.to_thread(engine.run_matte, data, model_name, box)
+        except RmbgInvalidInputError as exc:
+            return _json_error(str(exc), 400)
+        except Exception as exc:
+            return _json_error(str(exc), 500)
+
+        return web.Response(
+            body=result.png,
+            content_type="image/png",
+            headers={
+                "X-Rmbg-Model": result.model_id,
+                "X-Rmbg-Ms": f"{result.elapsed_ms:.1f}",
+            },
+        )
+
+    async def unload(request: web.Request) -> web.Response:
+        try:
+            return web.json_response(await asyncio.to_thread(engine.unload))
+        except Exception as exc:
+            return _json_error(str(exc), 500)
+
+    _add_route(app_or_routes, "GET", "/rmbg/models", models)
+    _add_route(app_or_routes, "POST", "/rmbg/run", run)
+    _add_route(app_or_routes, "POST", "/rmbg/unload", unload)

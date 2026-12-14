@@ -1,103 +1,117 @@
-# Krita SamSelect MM
+# Krita AI Tools MM
 
-Interactive **SAM 2.1 Large** object selection for **Krita 6.0.5**, powered by your existing **ComfyUI** server as the inference backend.
+Native C++ **SAM 2.1 Large Select** and **Remove Background (BiRefNet / RMBG-2.0)** tools for **Krita 6.0.5 (Windows)**, powered by your existing **ComfyUI** server as the GPU inference backend.
 
-## Overview
+> **Important — Who This Is For (Read Before Installing)**
+>
+> This plugin is built for **Krita power users who already run a [ComfyUI](https://github.com/comfyanonymous/ComfyUI) server** (locally or over LAN — e.g. alongside Acly's [`krita-ai-diffusion`](https://github.com/Acly/krita-ai-diffusion)) with SAM 2.1 and/or BiRefNet / RMBG-2.0 weights on disk.
+>
+> - **Not a standalone installer:** Krita itself stays 100% free of PyTorch/CUDA/ML runtimes — all GPU inference happens on your ComfyUI server over plain HTTP.
+> - **Looking for a standalone, zero-ComfyUI plugin?** Use Acly's fantastic [`krita-vision-tools`](https://github.com/Acly/krita-vision-tools) instead!
+> - **Want to fork a standalone backend?** Because the Krita C++ plugin only talks to a tiny plain HTTP API (`/sam2_interactive/*` and `/rmbg/*`), anyone can swap in a standalone local Python/ONNX/FastAPI microserver without changing a single line of C++.
 
-One native tool, zero fuss: pick an object with clicks and drag-boxes directly on the canvas, and Krita's real marching-ants selection updates instantly.
+---
 
-**Key features**
+## Included Native Tools
 
-- **One native tool** at the end of the toolbox **Selections** section — a real C++ `KisTool`, not a dialog or a script.
-- **Direct on-canvas input**: plain click selects a point, hold-and-drag selects a box; results apply as a normal Krita selection (undoable).
-- **Instant candidate switching**: every prediction returns 3 SAM 2.1 mask candidates — press `1`/`2`/`3` to switch between them with no server round-trip.
-- **Zero ML bloat inside Krita**: the Krita side is one small native DLL plus a ~100-line loader; no torch, no numpy, no PIL in Krita.
-- **Reuses your existing ComfyUI GPU**: inference runs inside ComfyUI (SAM 2.1 Large, fp16); the image is encoded once per canvas, so prompts answer in ~100 ms, and VRAM is freed automatically after 180 s of idleness.
+Both tools live at the end of Krita's **Selections** toolbox section (`ToolBoxSection::Select`), built directly on Krita's native `KisToolSelect` base (same native feel as Krita's built-in selection tools and Acly's `krita-vision-tools`):
 
-## Controls
+### 1. SAM 2.1 Large Select
+One combined click-and-box selection tool — no separate point/box tools, no floating popups, no leftover boxes or colored dots stuck on the canvas:
 
 | Input | Action |
 | --- | --- |
-| **Left-click** | New selection at that point (immediate) |
-| **Left-click, hold & drag** (≥ ~6 px) | New selection inside the drawn box (immediate) |
-| **Shift+Left-click** / **Shift+drag** | Expand selection (`+` point) or boolean **Add** box (green) |
-| **Alt+Left-click** / **Alt+drag** / **Right-click** | Shrink/subtract (`−` point) or boolean **Subtract** box (red) |
-| **`1` / `2` / `3`** | Switch between the 3 cached mask candidates instantly (no server round-trip) |
-| **`Backspace`** | Remove the last prompt point/box and re-predict |
-| **`Enter` / `Return`** | Commit: clears the canvas markers, keeps the Krita selection |
-| **`Escape`** | Clear markers and reset the tool |
+| **Left-click** | Immediate single-point SAM 2.1 selection (`Replace`) |
+| **Left-click, hold & drag** (≥ 6 px) | Immediate box SAM 2.1 selection (`Replace`); native outline disappears immediately on release |
+| **`Shift` + Click / Drag** | Native boolean **Add** (`+` cursor) |
+| **`Alt` + Click / Drag** | Native boolean **Subtract** (`−` cursor) |
+| **`Shift+Alt` + Click / Drag** | Native boolean **Intersect** |
+| **`1` / `2` / `3`** | Instantly switch between the 3 cached SAM 2.1 mask candidates (with live IoU scores, zero server round-trip) |
+| **Right-click on canvas** | Standard Krita Selection context menu |
+| **Right-click on toolbox icon** | Quick settings popup (Action mode, Sample layers, Candidates, Invert, Server URL, Connection test, Free VRAM) |
 
-*Ctrl+click / Ctrl+drag also works as an additive (expand) prompt.*
+- **Native Krita Tool Options (`KisSelectionOptions`):** Replace / Add / Subtract / Intersect, Anti-aliasing, Grow / Shrink, Feather, Reference Layers (All Layers / Current Layer / Color-Labeled), plus the compact **SAM 2.1** section (`1/2/3`, Invert, Free VRAM, Green/Red connection lamp, `Server...`).
+- **Instant repeat clicks:** Canvas image embedding is cached on ComfyUI (and automatically invalidated via `sigImageUpdated` whenever you paint/edit), so repeat clicks answer in **~6–10 ms** on an RTX 4090.
 
-## Tool Options
+### 2. Remove Background (BiRefNet / RMBG-2.0)
+One-click high-resolution cutout and true 8-bit soft alpha matting directly on the Krita canvas:
 
-All controls live in the tool-options docker while the tool is active:
-
-| Control | What it does |
+| Input | Action |
 | --- | --- |
-| **`1` `2` `3`** buttons | The 3 mask candidates with live IoU scores (e.g. `2 · 0.98`); the best candidate is applied and highlighted automatically |
-| **Replace / Add / Subtract / Intersect** | How the predicted mask is combined with the existing selection |
-| **Merged / Layer** | What gets sent to the server: the full merged image, or the active layer only |
-| **Invert** | Invert the mask before applying it |
-| **Feather** (0–30 px) | Feather the selection edge |
-| **Clear** | Remove all prompts, markers and cached candidates |
-| **Free VRAM** | Unload the SAM 2 model from GPU memory immediately |
-| **Status line & progress bar** | Live busy cursor, progress bar, on-canvas toast notifications, and `SAM 2.1 · N ms` / error status |
+| **Left-click** (or **Run Full Image**) | Removes background across the full canvas / active layer |
+| **Left-click, hold & drag** (≥ 6 px) | Runs background removal only inside the dragged box |
+| **`Shift` / `Alt` + Click or Drag** | In **Selection** output mode: native Add / Subtract |
+| **Right-click on toolbox icon** | Quick settings popup (Model picker, Output mode, Sample layers, Invert, Run Full Image, Server URL, Connection test, Free VRAM) |
+
+- **Supported local ComfyUI models** (auto-discovered from `ComfyUI/models/RMBG/`, zero downloads):
+  - **BiRefNet HR (2K)** (`BiRefNet-HR.safetensors`) — sharp high-resolution cutouts
+  - **BiRefNet Matting (Hair/Alpha)** (`BiRefNet_lite-matting.safetensors`) — true 8-bit soft alpha for hair, glass, smoke, and semi-transparent edges
+  - **BiRefNet Dynamic** (`BiRefNet_dynamic.safetensors`)
+  - **BiRefNet General** (`BiRefNet-general.safetensors`)
+  - **RMBG 2.0** (`RMBG-2.0/model.safetensors`)
+- **Three output modes** (all preserve full 8-bit soft alpha and Krita undo):
+  - **Transparency Mask** *(default, non-destructive)* — attaches a `KisTransparencyMask` to the active layer so you can refine edges anytime with a brush
+  - **Selection** — applies directly as Krita's live selection (with native Grow/Shrink, Feather, Anti-Alias)
+  - **Erase Background** — multiplies the active layer's alpha channel directly (falls back to Transparency Mask on non-erasable/group layers)
+
+---
+
+## Server Configuration & Connection Status Lamp
+
+- **Standalone config:** Saved in `%APPDATA%\krita\ai_tools_mm\settings.json` (`{"server_url": "http://..."}`).
+- **Automatic first-run import:** If `ai_tools_mm\settings.json` does not exist yet, the plugin automatically imports `server_url` from Acly's `%APPDATA%\krita\ai_diffusion\settings.json` if present; otherwise it defaults to `http://127.0.0.1:8188`.
+- **Change URL anytime inside Krita:** Click **`Server...`** in Tool Options or **`ComfyUI Server URL...`** in the toolbox icon's right-click menu.
+- **Connection status lamp:** Both tools display a live status indicator (**Green** = ComfyUI + routes reachable, **Red** = unreachable / route 404, **Gray** = checking).
+
+---
+
+## Hardware & VRAM Requirements (Measured FP16)
+
+Only one RMBG model is held on GPU at a time; both SAM 2.1 and RMBG auto-unload after **180 seconds of idleness** (or immediately via **Free VRAM**), releasing GPU memory back to ~16 MiB. On CUDA out-of-memory, RMBG automatically falls back to CPU (FP32).
+
+| Model | Measured Model VRAM | Peak During Run | Inference (RTX 4090) | 4 GB GPU? |
+| --- | ---: | ---: | ---: | :---: |
+| **BiRefNet Matting** (1024 px) | ~93 MiB | < 1 GB | ~68 ms | Yes |
+| **BiRefNet General / Dynamic / RMBG 2.0** (1024 px) | ~440 MiB | ~1.2–1.8 GB | ~142 ms | Yes |
+| **SAM 2.1 Large** (FP16) | ~605 MiB | ~1.5–2.0 GB | ~6 ms / click | Yes |
+| **BiRefNet HR** (2048 px / 2K) | ~444 MiB | ~3–4+ GB | ~1.3 s | Tight (6–8 GB+ recommended) |
+
+---
 
 ## Installation
 
-### 1. ComfyUI backend
+### 1. ComfyUI Backend
 
 **Prerequisites**
-
 - A running [ComfyUI](https://github.com/comfyanonymous/ComfyUI) installation.
-- The `sam2` package installed in ComfyUI's Python environment.
-- A SAM 2.1 checkpoint, e.g. `sam2.1_hiera_large-fp16.safetensors`, in `ComfyUI/models/sam2/`.
+- For **SAM 2.1 Select**: `sam2` installed in ComfyUI's Python environment + `sam2.1_hiera_large-fp16.safetensors` in `ComfyUI/models/sam2/`.
+- For **Remove BG**: local BiRefNet / RMBG-2.0 checkpoints and model scripts under `ComfyUI/models/RMBG/BiRefNet/` and/or `ComfyUI/models/RMBG/RMBG-2.0/` (the standard layout used by `comfyui-rmbg`).
 
 **Steps**
+1. Copy (or junction/symlink) `comfyui_sam2_interactive/` into `ComfyUI/custom_nodes/comfyui_sam2_interactive/`.
+2. Restart ComfyUI. You should see `[comfyui_sam2_interactive] Registered /sam2_interactive/* and /rmbg/* routes` in the ComfyUI log.
 
-1. Copy (or symlink/junction) the `comfyui_sam2_interactive/` folder into `ComfyUI/custom_nodes/comfyui_sam2_interactive/`.
-2. Restart ComfyUI.
-3. Verify: `GET http://<host>:8188/sam2_interactive/health` returns `200` with JSON like `{"ok": true, "loaded": false, ...}`.
+### 2. Krita 6.0.5 Plugin (Windows x64)
 
-### 2. Krita plugin (Windows x64, Krita 6.0.5)
+1. Copy `plugin/sam2_select/` and `plugin/sam2_select.desktop` into `%APPDATA%\krita\pykrita\`.
+2. Restart Krita and enable **AI Tools MM (SAM 2.1 Select & Remove BG)** under *Settings → Configure Krita → Python Plugin Manager*, then restart Krita once more.
+3. Both tools appear at the bottom of the **Selections** section in the toolbox.
 
-1. Copy (or symlink) `plugin/sam2_select/` **and** `plugin/sam2_select.desktop` into `%APPDATA%\krita\pykrita\`.
-2. Start Krita → **Settings → Configure Krita → Python Plugin Manager** and enable **SAM 2.1 Large Select**.
-3. Restart Krita.
-4. Pick the tool at the **end of the toolbox Selections section** (crosshair/target icon) and click directly on the canvas.
+*Note: The bundled `kritatoolsamselect.dll` is compiled specifically for **Krita 6.0.5 (Windows x64, Qt 6.11.3)** and verifies Krita's version before loading.*
 
-The loader copies the DLL to `%LOCALAPPDATA%\sam2_select\` and loads it — no admin rights, nothing written into the Krita install folder.
+---
 
-> **Note:** the shipped DLL is built for Krita **6.0.5** only; the loader refuses any other version. Rebuilding for other Krita versions is described in [GEMINI.md](GEMINI.md).
+## Credits & Acknowledgements
 
-## Server URL & VRAM behavior
+Huge, heartfelt thanks to the developers and open-source communities whose work made this project possible:
 
-- The ComfyUI URL is read automatically from `%APPDATA%\krita\ai_diffusion\settings.json` (`server_url` — the same file the AI Diffusion docker writes), falling back to `http://192.168.188.114:8188`.
-- The SAM 2 model is loaded on the first prompt and **auto-unloaded from VRAM after 180 s of idleness**.
-- Press **Free VRAM** in the tool options to unload it manually at any time.
-
-## Troubleshooting
-
-| Problem | Likely cause | Fix |
-| --- | --- | --- |
-| `/sam2_interactive/*` returns 404 / routes missing | ComfyUI was not restarted after installing the custom node | Restart ComfyUI, then re-check `/sam2_interactive/health` |
-| Tool shows "Cannot reach ComfyUI" | Server unreachable | Check the URL in `%APPDATA%\krita\ai_diffusion\settings.json`, that ComfyUI is running, and that the firewall allows port 8188 |
-| Tool icon missing from Selections | Wrong Krita version or plugin not enabled | Use Krita 6.0.5 Windows x64, enable the plugin in the Python Plugin Manager and restart Krita; check the log (Settings → Tool Views → Enable Log Capture) for `[sam2_select]` messages |
-| Need a build for a newer Krita | The DLL is binary-locked to 6.0.5 | See [GEMINI.md](GEMINI.md) for the build recipe |
-
-## Repository layout
-
-| Path | Contents |
-| --- | --- |
-| `Tool-plugin/` | Native Krita tool sources (`KisToolSamSelect`, factory, icons, `CMakeLists.txt` → builds `kritatoolsamselect.dll`) |
-| `plugin/sam2_select/` | Tiny Python loader (`__init__.py`) + `lib/kritatoolsamselect.dll` + icon |
-| `plugin/sam2_select.desktop` | Krita Python plugin descriptor |
-| `comfyui_sam2_interactive/` | ComfyUI HTTP backend (`/sam2_interactive/health`, `/set_image`, `/predict`, `/unload`) |
-| `tests/` | GPU/HTTP backend tests (`test_backend.py`) |
-| `docs/PITFALLS.md` | Verified build/test pitfalls |
-| `GEMINI.md` | Developer guide: machine layout, build & verification commands, architecture |
+- **[Acly](https://github.com/Acly)** — our hero developer! Creator of [`krita-ai-diffusion`](https://github.com/Acly/krita-ai-diffusion) and [`krita-vision-tools`](https://github.com/Acly/krita-vision-tools). His clean native C++ Krita tool architecture (`KisToolSelectBase`, `KisSelectionOptions`, `KisProcessingApplicator`, toolbox action injection) and Krita–ComfyUI workflow directly inspired this plugin.
+- **The [Krita](https://krita.org/) Development Team** — for building an extraordinary open-source painting application and keeping its C++ plugin architecture accessible.
+- **Meta AI** — for [Segment Anything Model 2 (SAM 2.1)](https://github.com/facebookresearch/sam2) (Apache-2.0).
+- **ZhengPeng7 & contributors** — for [BiRefNet](https://github.com/ZhengPeng7/BiRefNet) (HR, Dynamic, General, and Matting checkpoints).
+- **BRIA AI** — for RMBG-2.0.
+- **comfyanonymous & the [ComfyUI](https://github.com/comfyanonymous/ComfyUI) community** — for the extensible GPU inference server and custom-node ecosystem (including `comfyui-rmbg`).
 
 ## License
 
-GPL-3.0-or-later. The SAM 2.1 model weights remain under their upstream Apache-2.0 license.
+Plugin C++ and Python sources are licensed under **GPL-2.0-or-later** (matching Krita). Third-party models remain subject to their respective licenses.

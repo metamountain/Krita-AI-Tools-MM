@@ -8,5 +8,7 @@
     <qresource prefix="/pics">
         <file>dark_sam2_select.svg</file>
         <file>light_sam2_select.svg</file>
+        <file>dark_rmbg.svg</file>
+        <file>light_rmbg.svg</file>
     </qresource>
 </RCC>

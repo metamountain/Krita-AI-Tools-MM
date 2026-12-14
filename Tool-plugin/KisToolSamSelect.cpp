@@ -4,29 +4,35 @@
  */
 
 #include "KisToolSamSelect.h"
+#include "AiServerConfig.h"
 
 #include <klocalizedstring.h>
 #include <kundo2magicstring.h>
 
-#include <KoCanvasBase.h>
 #include <KoPointerEvent.h>
 #include <KoViewConverter.h>
 
-#include <KisSelectionTags.h>
+#include <KisMainWindow.h>
+#include <KisOptimizedBrushOutline.h>
+#include <KisOptionCollectionWidget.h>
 #include <KisViewManager.h>
 #include <kis_canvas2.h>
-#include <kis_coordinates_converter.h>
 #include <kis_cursor.h>
+#include <kis_default_bounds.h>
 #include <kis_image.h>
-#include <kis_input_manager.h>
 #include <kis_node.h>
 #include <kis_paint_device.h>
 #include <kis_pixel_selection.h>
+#include <kis_processing_applicator.h>
 #include <kis_selection_filters.h>
+#include <kis_selection_options.h>
 #include <kis_selection_tool_helper.h>
 
+#include <QAction>
+#include <QActionGroup>
 #include <QBuffer>
 #include <QCheckBox>
+#include <QDockWidget>
 #include <QFile>
 #include <QHBoxLayout>
 #include <QIcon>
@@ -36,46 +42,21 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineF>
-#include <QMouseEvent>
+#include <QMenu>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QProgressBar>
-#include <QSpinBox>
-#include <QTabletEvent>
+#include <QTimer>
 #include <QToolButton>
+#include <QVariant>
 #include <QVBoxLayout>
 #include <QWidget>
 
 namespace {
 
-constexpr qreal kMarkerRadius = 7.0;      // view pixels
-constexpr qreal kGlyphHalf = 3.5;         // view pixels
-constexpr qreal kBoxDragThreshold = 6.0;  // view pixels before click becomes a box drag
-
-void drawMarker(QPainter &gc, const QPointF &center, bool positive)
-{
-    gc.setRenderHint(QPainter::Antialiasing);
-    const QColor fill = positive ? QColor(46, 204, 113) : QColor(231, 76, 60);
-    gc.setPen(QPen(QColor(255, 255, 255), 2.0));
-    gc.setBrush(fill);
-    gc.drawEllipse(center, kMarkerRadius, kMarkerRadius);
-    // White + (positive) or - (negative) glyph inside the marker.
-    gc.setPen(QPen(Qt::white, 2.0));
-    gc.drawLine(QPointF(center.x() - kGlyphHalf, center.y()),
-                QPointF(center.x() + kGlyphHalf, center.y()));
-    if (positive) {
-        gc.drawLine(QPointF(center.x(), center.y() - kGlyphHalf),
-                    QPointF(center.x(), center.y() + kGlyphHalf));
-    }
-}
-
-void drawPromptBox(QPainter &gc, const QRectF &viewRect, const QColor &color = QColor(0, 190, 255))
-{
-    gc.setPen(QPen(color, 2.0, Qt::DashLine));
-    gc.setBrush(Qt::NoBrush);
-    gc.drawRect(viewRect);
-}
+// View-pixel distance before a click becomes a box drag.
+constexpr qreal kBoxDragThreshold = 6.0;
 
 } // namespace
 
@@ -84,45 +65,63 @@ void drawPromptBox(QPainter &gc, const QRectF &viewRect, const QColor &color = Q
 // ---------------------------------------------------------------------------
 
 KisToolSamSelect::KisToolSamSelect(KoCanvasBase *canvas)
-    : KisTool(canvas, KisCursor::crossCursor())
+    : KisToolSelect(canvas,
+                    KisCursor::load("tool_rectangular_selection_cursor.png", 6, 6),
+                    i18n("SAM 2.1 Select"))
     , m_nam(new QNetworkAccessManager(this))
 {
     setObjectName(QStringLiteral("tool_samselect"));
+    // Attach the toolbox context menu as soon as the event loop runs, so the
+    // right-click quick settings work even before the first left-click on the
+    // canvas. Guarded and idempotent; activate() retries it as well.
+    QTimer::singleShot(0, this, [this]() {
+        setupToolBoxContextMenu(false);
+    });
 }
 
-KisToolSamSelect::~KisToolSamSelect() = default;
+KisToolSamSelect::~KisToolSamSelect()
+{
+    releaseToolBoxMenu();
+}
 
 void KisToolSamSelect::activate(const QSet<KoShape *> &shapes)
 {
-    KisTool::activate(shapes);
-    // Right-click is bound to "Show Popup Widget" in Krita's default canvas
-    // input profile and never reaches beginPrimaryAction; a priority event
-    // filter on the input manager turns it into a negative point instead
-    // (same pattern as KisToolOutlineBase).
-    if (KisCanvas2 *kisCanvas = qobject_cast<KisCanvas2 *>(canvas())) {
-        if (KisInputManager *inputManager = kisCanvas->globalInputManager()) {
-            inputManager->attachPriorityEventFilter(this);
-        }
+    KisToolSelect::activate(shapes);
+    // Claim/refresh the toolbox context menu on every activation: the active
+    // document view always owns the menu of its own toolbox button.
+    setupToolBoxContextMenu(true);
+    // Lazily probe the server once per activation (skipped while a probe is
+    // already in flight) to drive the green/red connection lamp.
+    checkServerHealth();
+    // Re-encode the SAM image whenever the canvas changes underneath us.
+    if (const KisImageSP image = currentImage()) {
+        connect(image.data(), SIGNAL(sigImageUpdated(QRect)),
+                this, SLOT(slotImageUpdated(QRect)),
+                Qt::UniqueConnection);
     }
 }
 
 void KisToolSamSelect::deactivate()
 {
-    if (KisCanvas2 *kisCanvas = qobject_cast<KisCanvas2 *>(canvas())) {
-        if (KisInputManager *inputManager = kisCanvas->globalInputManager()) {
-            inputManager->detachPriorityEventFilter(this);
-        }
+    if (const KisImageSP image = currentImage()) {
+        disconnect(image.data(), SIGNAL(sigImageUpdated(QRect)),
+                   this, SLOT(slotImageUpdated(QRect)));
     }
     // Cancel any in-flight request cleanly: its finished() handler compares
     // the reply against m_activeReply and ignores (then deletes) stale replies.
     cancelActiveRequest();
     m_dragging = false;
-    m_filterDragging = false;
     m_dragExceededThreshold = false;
     m_rubberViewRect = QRectF();
+    endSelectInteraction();
     setBusy(false);
     updateCanvas();
-    KisTool::deactivate();
+    KisToolSelect::deactivate();
+}
+
+void KisToolSamSelect::slotImageUpdated(const QRect &)
+{
+    m_imageDirty = true;
 }
 
 void KisToolSamSelect::cancelActiveRequest()
@@ -133,185 +132,116 @@ void KisToolSamSelect::cancelActiveRequest()
     m_activeReply = nullptr;
     m_activeRequest = RequestKind::None;
     m_predictDirty = false;
-    setBusy(false);
 }
 
 // ---------------------------------------------------------------------------
-// Painting
+// Painting -- only the live drag rectangle is ever drawn; there are no
+// persistent markers or boxes on the canvas.
 // ---------------------------------------------------------------------------
 
 void KisToolSamSelect::paint(QPainter &gc, const KoViewConverter &converter)
 {
     Q_UNUSED(converter); // pixelToView() applies the converter internally
-    for (const Prompt &prompt : m_prompts) {
-        if (prompt.kind == Prompt::Point) {
-            drawMarker(gc, pixelToView(prompt.pixel), prompt.positive);
-        } else {
-            drawPromptBox(gc, pixelToView(prompt.rect));
-        }
+    if (!m_dragging || !m_dragExceededThreshold) {
+        return;
     }
-    if (m_dragging && m_dragExceededThreshold) {
-        const QColor boxColor = (m_dragOp == DragOp::AltSubtract)
-                                    ? QColor(231, 76, 60)
-                                    : (m_dragOp == DragOp::ShiftAdd ? QColor(46, 204, 113)
-                                                                    : QColor(0, 190, 255));
-        drawPromptBox(gc, pixelToView(m_dragRect), boxColor);
-    }
+    KisOptimizedBrushOutline path;
+    path.addRect(pixelToView(m_dragRect).toAlignedRect());
+    paintToolOutline(&gc, path);
 }
 
 // ---------------------------------------------------------------------------
-// Pointer input
+// Pointer input -- one combined click-or-drag gesture. Short click (< 6 view
+// px movement) becomes a single positive point prompt; hold-and-drag becomes
+// a single box prompt. Shift/Alt combinations are handled natively by
+// KisToolSelectBase and resolved via selectionAction() at release time.
 // ---------------------------------------------------------------------------
 
 void KisToolSamSelect::beginPrimaryAction(KoPointerEvent *event)
 {
-    const QPointF pixelPoint = convertToPixelCoord(event);
-    if (event->button() == Qt::RightButton) {
-        addPromptPoint(pixelPoint, false, false);
+    KisToolSelect::beginPrimaryAction(event);
+    if (isMovingSelection() || !selectionEditable()) {
         return;
     }
-    if (event->modifiers() & Qt::AltModifier) {
-        startRubberBand(pixelPoint, DragOp::AltSubtract);
-        return;
-    }
-    const DragOp op = (event->modifiers() & Qt::ShiftModifier) ? DragOp::ShiftAdd : DragOp::Normal;
-    startRubberBand(pixelPoint, op);
+    beginSelectInteraction();
+    m_dragging = true;
+    m_dragExceededThreshold = false;
+    m_dragStart = convertToPixelCoord(event);
+    m_dragRect = QRectF(m_dragStart, QSizeF(0, 0));
+    m_rubberViewRect = QRectF();
 }
 
 void KisToolSamSelect::continuePrimaryAction(KoPointerEvent *event)
 {
+    if (isMovingSelection()) {
+        KisToolSelect::continuePrimaryAction(event);
+        return;
+    }
     if (!m_dragging) {
         return;
     }
-    updateRubberBand(convertToPixelCoord(event));
+    const QPointF pixelPoint = convertToPixelCoord(event);
+    m_dragRect = QRectF(m_dragStart, pixelPoint).normalized();
+    const QPointF viewStart = pixelToView(m_dragStart);
+    const QPointF viewPoint = pixelToView(pixelPoint);
+    if (!m_dragExceededThreshold) {
+        if (QLineF(viewStart, viewPoint).length() < kBoxDragThreshold) {
+            return;
+        }
+        m_dragExceededThreshold = true;
+    }
+    const QRectF newViewRect = pixelToView(m_dragRect).adjusted(-4, -4, 4, 4);
+    updateCanvasViewRect(m_rubberViewRect.united(newViewRect));
+    m_rubberViewRect = newViewRect;
 }
 
 void KisToolSamSelect::endPrimaryAction(KoPointerEvent *event)
 {
+    if (isMovingSelection()) {
+        KisToolSelect::endPrimaryAction(event);
+        return;
+    }
     if (!m_dragging) {
+        endSelectInteraction();
         return;
     }
-    finishRubberBand(convertToPixelCoord(event));
+
+    // Snapshot the selection action BEFORE ending the interaction: by the
+    // time the HTTP reply returns, the user has usually released Shift/Alt.
+    const SelectionAction action = selectionAction();
+    const bool wasBox = m_dragExceededThreshold;
+    const QPointF pixelPoint = convertToPixelCoord(event);
+
+    m_dragging = false;
+    m_dragExceededThreshold = false;
+    if (!m_rubberViewRect.isEmpty()) {
+        updateCanvasViewRect(m_rubberViewRect); // erase the rubber band
+        m_rubberViewRect = QRectF();
+    }
+    endSelectInteraction();
+
+    Prompt prompt;
+    if (wasBox) {
+        prompt.isBox = true;
+        prompt.rect = QRectF(m_dragStart, pixelPoint).normalized();
+    } else {
+        prompt.isBox = false;
+        prompt.point = m_dragStart;
+    }
+    submitPrompt(prompt, action);
 }
 
-void KisToolSamSelect::beginAlternateAction(KoPointerEvent *event, AlternateAction action)
+void KisToolSamSelect::submitPrompt(const Prompt &prompt, SelectionAction action)
 {
-    if (action == ChangeSize) {
-        startRubberBand(convertToPixelCoord(event), DragOp::ShiftAdd);
+    m_pendingPrompt = prompt;
+    m_pendingAction = action;
+    if (m_activeRequest != RequestKind::None) {
+        // Request coalescing: remember that a newer prompt arrived and fire
+        // the latest one once the in-flight request finishes.
+        m_predictDirty = true;
         return;
     }
-    if (action == SampleFgImage) {
-        startRubberBand(convertToPixelCoord(event), DragOp::ShiftAdd);
-        return;
-    }
-    KisTool::beginAlternateAction(event, action);
-}
-
-void KisToolSamSelect::continueAlternateAction(KoPointerEvent *event, AlternateAction action)
-{
-    if ((action == ChangeSize || action == SampleFgImage) && m_dragging) {
-        updateRubberBand(convertToPixelCoord(event));
-        return;
-    }
-    KisTool::continueAlternateAction(event, action);
-}
-
-void KisToolSamSelect::endAlternateAction(KoPointerEvent *event, AlternateAction action)
-{
-    if ((action == ChangeSize || action == SampleFgImage) && m_dragging) {
-        finishRubberBand(convertToPixelCoord(event));
-        return;
-    }
-    KisTool::endAlternateAction(event, action);
-}
-
-bool KisToolSamSelect::eventFilter(QObject *obj, QEvent *event)
-{
-    Q_UNUSED(obj);
-    const QEvent::Type type = event->type();
-
-    // Continue / finish a Shift+Left or Alt+Left gesture captured below.
-    if (m_filterDragging) {
-        if (type == QEvent::MouseMove) {
-            const QMouseEvent *me = static_cast<QMouseEvent *>(event);
-            QPointF px;
-            if (widgetPosToPixel(me->position(), px)) {
-                updateRubberBand(px);
-            }
-            return true;
-        }
-        if (type == QEvent::TabletMove) {
-            const QTabletEvent *te = static_cast<QTabletEvent *>(event);
-            QPointF px;
-            if (widgetPosToPixel(te->position(), px)) {
-                updateRubberBand(px);
-            }
-            return true;
-        }
-        if (type == QEvent::MouseButtonRelease) {
-            const QMouseEvent *me = static_cast<QMouseEvent *>(event);
-            if (me->button() == Qt::LeftButton) {
-                m_filterDragging = false;
-                QPointF px;
-                if (widgetPosToPixel(me->position(), px)) {
-                    finishRubberBand(px);
-                }
-                return true;
-            }
-        }
-        if (type == QEvent::TabletRelease) {
-            const QTabletEvent *te = static_cast<QTabletEvent *>(event);
-            m_filterDragging = false;
-            QPointF px;
-            if (widgetPosToPixel(te->position(), px)) {
-                finishRubberBand(px);
-            }
-            return true;
-        }
-        return false;
-    }
-
-    // Intercept Right-click (subtract point) and Shift/Alt+Left (expand/shrink
-    // click or boolean add/subtract box) BEFORE Krita's default canvas shortcuts
-    // (Popup Palette / Change Primary Setting) can steal them.
-    if (type == QEvent::MouseButtonPress || type == QEvent::MouseButtonDblClick) {
-        const QMouseEvent *me = static_cast<QMouseEvent *>(event);
-        if (me->button() == Qt::RightButton) {
-            addPromptAtWidgetPos(me->position(), false);
-            return true;
-        }
-        if (me->button() == Qt::LeftButton && !(me->modifiers() & Qt::ControlModifier)) {
-            const bool shift = (me->modifiers() & Qt::ShiftModifier) != 0;
-            const bool alt = (me->modifiers() & Qt::AltModifier) != 0;
-            if (shift || alt) {
-                QPointF px;
-                if (widgetPosToPixel(me->position(), px)) {
-                    m_filterDragging = true;
-                    startRubberBand(px, alt ? DragOp::AltSubtract : DragOp::ShiftAdd);
-                    return true;
-                }
-            }
-        }
-    } else if (type == QEvent::TabletPress) {
-        const QTabletEvent *te = static_cast<QTabletEvent *>(event);
-        if (te->button() == Qt::RightButton) {
-            addPromptAtWidgetPos(te->position(), false);
-            return true;
-        }
-        if (te->button() == Qt::LeftButton && !(te->modifiers() & Qt::ControlModifier)) {
-            const bool shift = (te->modifiers() & Qt::ShiftModifier) != 0;
-            const bool alt = (te->modifiers() & Qt::AltModifier) != 0;
-            if (shift || alt) {
-                QPointF px;
-                if (widgetPosToPixel(te->position(), px)) {
-                    m_filterDragging = true;
-                    startRubberBand(px, alt ? DragOp::AltSubtract : DragOp::ShiftAdd);
-                    return true;
-                }
-            }
-        }
-    }
-    return false;
+    sendPredict();
 }
 
 // ---------------------------------------------------------------------------
@@ -327,204 +257,49 @@ void KisToolSamSelect::keyPressEvent(QKeyEvent *event)
         const int index = event->key() - Qt::Key_1;
         if (index < m_masks.size()) {
             m_activeCandidate = index;
-            applyCandidate(index);
+            applyCandidate(index, m_lastAppliedAction);
             refreshCandidateButtons();
         }
         return;
     }
-    case Qt::Key_Backspace:
-        popLastPrompt();
-        return;
-    case Qt::Key_Return:
-    case Qt::Key_Enter:
-        // Commit: clear the canvas markers, keep Krita's selection.
-        clearPrompts();
-        setStatusText(i18n("Selection committed"));
-        updateCanvas();
-        return;
-    case Qt::Key_Escape:
-        clearPrompts();
-        cancelActiveRequest(); // a stale prediction must not re-apply after reset
-        m_masks.clear();
-        m_scores.clear();
-        m_bestIndex = 0;
-        m_activeCandidate = -1;
-        refreshCandidateButtons();
-        setStatusText(i18n("Ready"));
-        updateCanvas();
-        return;
     default:
         break;
     }
-    KisTool::keyPressEvent(event);
+    KisToolSelect::keyPressEvent(event);
 }
 
 // ---------------------------------------------------------------------------
-// Prompt handling
+// Cursors
 // ---------------------------------------------------------------------------
 
-bool KisToolSamSelect::widgetPosToPixel(const QPointF &widgetPos, QPointF &pixelOut)
+void KisToolSamSelect::resetCursorStyle()
 {
-    KisCanvas2 *kisCanvas = qobject_cast<KisCanvas2 *>(canvas());
-    if (!kisCanvas) {
-        return false;
-    }
-    const QPointF docPoint = kisCanvas->coordinatesConverter()->widgetToDocument(widgetPos);
-    pixelOut = convertToPixelCoord(docPoint);
-    return true;
-}
-
-void KisToolSamSelect::addPromptPoint(const QPointF &pixelPoint, bool positive, bool replaceExisting)
-{
-    m_overrideApplyMode = false;
-    if (replaceExisting && !m_prompts.isEmpty()) {
-        m_prompts.clear();
-        updateCanvas();
-    }
-    Prompt prompt;
-    prompt.kind = Prompt::Point;
-    prompt.pixel = pixelPoint;
-    prompt.positive = positive;
-    m_prompts.append(prompt);
-    updateCanvasViewRect(pixelToView(QRectF(pixelPoint, QSizeF(1, 1))).adjusted(-12, -12, 12, 12));
-    schedulePredict();
-}
-
-void KisToolSamSelect::addPromptAtWidgetPos(const QPointF &widgetPos, bool positive)
-{
-    QPointF px;
-    if (widgetPosToPixel(widgetPos, px)) {
-        addPromptPoint(px, positive, false);
-    }
-}
-
-void KisToolSamSelect::popLastPrompt()
-{
-    if (m_prompts.isEmpty()) {
-        setStatusText(i18n("Nothing to remove"));
+    if (m_busy) {
+        useCursor(KisCursor::waitCursor());
         return;
     }
-    m_prompts.removeLast();
-    updateCanvas();
-    if (m_prompts.isEmpty()) {
-        setStatusText(i18n("Ready"));
-        return;
+    switch (selectionAction()) {
+    case SELECTION_ADD:
+        useCursor(KisCursor::load("tool_rectangular_selection_cursor_add.png", 6, 6));
+        break;
+    case SELECTION_SUBTRACT:
+        useCursor(KisCursor::load("tool_rectangular_selection_cursor_sub.png", 6, 6));
+        break;
+    case SELECTION_INTERSECT:
+        useCursor(KisCursor::load("tool_rectangular_selection_cursor_inter.png", 6, 6));
+        break;
+    case SELECTION_SYMMETRICDIFFERENCE:
+        useCursor(KisCursor::load("tool_rectangular_selection_cursor_symdiff.png", 6, 6));
+        break;
+    default:
+        KisToolSelect::resetCursorStyle();
+        break;
     }
-    schedulePredict();
-}
-
-void KisToolSamSelect::clearPrompts()
-{
-    if (m_prompts.isEmpty() && !m_dragging) {
-        return;
-    }
-    m_prompts.clear();
-    m_dragging = false;
-    m_filterDragging = false;
-    m_dragExceededThreshold = false;
-    m_overrideApplyMode = false;
-    m_rubberViewRect = QRectF();
-    updateCanvas();
-}
-
-void KisToolSamSelect::startRubberBand(const QPointF &pixelPoint, DragOp op)
-{
-    m_dragging = true;
-    m_dragOp = op;
-    m_dragExceededThreshold = false;
-    m_dragStart = pixelPoint;
-    m_dragRect = QRectF(pixelPoint, QSizeF(0, 0));
-    m_rubberViewRect = QRectF();
-}
-
-void KisToolSamSelect::updateRubberBand(const QPointF &pixelPoint)
-{
-    m_dragRect = QRectF(m_dragStart, pixelPoint).normalized();
-    const QPointF v0 = pixelToView(m_dragStart);
-    const QPointF v1 = pixelToView(pixelPoint);
-    if (!m_dragExceededThreshold) {
-        if (QLineF(v0, v1).length() < kBoxDragThreshold) {
-            return;
-        }
-        m_dragExceededThreshold = true;
-    }
-    const QRectF newViewRect = pixelToView(m_dragRect).adjusted(-8, -8, 8, 8);
-    updateCanvasViewRect(m_rubberViewRect.united(newViewRect));
-    m_rubberViewRect = newViewRect;
-}
-
-void KisToolSamSelect::finishRubberBand(const QPointF &pixelPoint)
-{
-    const bool wasBox = m_dragExceededThreshold;
-    const DragOp op = m_dragOp;
-    m_dragging = false;
-    m_dragExceededThreshold = false;
-    if (!m_rubberViewRect.isEmpty()) {
-        updateCanvasViewRect(m_rubberViewRect); // erase the rubber band
-        m_rubberViewRect = QRectF();
-    }
-
-    if (!wasBox) {
-        if (op == DragOp::AltSubtract) {
-            // Alt+click -> shrink/subtract with negative point.
-            addPromptPoint(m_dragStart, false, false);
-        } else if (op == DragOp::ShiftAdd) {
-            // Shift+click -> expand with positive point.
-            addPromptPoint(m_dragStart, true, false);
-        } else {
-            // Plain click -> immediate new selection.
-            addPromptPoint(m_dragStart, true, true);
-        }
-        return;
-    }
-
-    // Hold-and-drag box: plain replaces, Shift+drag boolean-adds, Alt+drag boolean-subtracts.
-    const QRectF rect = QRectF(m_dragStart, pixelPoint).normalized();
-    m_prompts.clear();
-    updateCanvas();
-    if (op == DragOp::ShiftAdd) {
-        m_overrideApplyMode = true;
-        m_overrideApplyValue = ApplyMode::Add;
-    } else if (op == DragOp::AltSubtract) {
-        m_overrideApplyMode = true;
-        m_overrideApplyValue = ApplyMode::Subtract;
-    } else {
-        m_overrideApplyMode = false;
-    }
-    Prompt prompt;
-    prompt.kind = Prompt::Box;
-    prompt.rect = rect;
-    m_prompts.append(prompt);
-    updateCanvasViewRect(pixelToView(rect).adjusted(-8, -8, 8, 8));
-    schedulePredict();
 }
 
 // ---------------------------------------------------------------------------
 // Networking
 // ---------------------------------------------------------------------------
-
-QString KisToolSamSelect::serverBaseUrl()
-{
-    // ComfyUI URL from the AI Diffusion docker settings, same file the
-    // ai_diffusion plugin writes: %APPDATA%\krita\ai_diffusion\settings.json
-    const QByteArray appData = qgetenv("APPDATA");
-    if (!appData.isEmpty()) {
-        const QString path = QString::fromLocal8Bit(appData)
-                             + QStringLiteral("/krita/ai_diffusion/settings.json");
-        QFile file(path);
-        if (file.open(QIODevice::ReadOnly)) {
-            const QJsonObject object = QJsonDocument::fromJson(file.readAll()).object();
-            QString url = object.value(QStringLiteral("server_url")).toString().trimmed();
-            while (url.endsWith(QLatin1Char('/'))) {
-                url.chop(1);
-            }
-            if (!url.isEmpty()) {
-                return url;
-            }
-        }
-    }
-    return QStringLiteral("http://192.168.188.114:8188");
-}
 
 QRect KisToolSamSelect::currentImageBounds()
 {
@@ -545,12 +320,15 @@ QImage KisToolSamSelect::captureSourceImage(QRect &boundsOut)
     }
 
     KisPaintDeviceSP device;
-    if (m_source == SourceMode::Layer) {
-        KisNodeSP node = currentNode();
+    if (sampleLayersMode() == SampleCurrentLayer) {
+        const KisNodeSP node = currentNode();
         if (node) {
             device = node->projection();
             if (!device) {
                 device = node->paintDevice();
+            }
+            if (device && device->exactBounds().isEmpty()) {
+                device = nullptr; // fall back to merged projection on empty layer
             }
         }
     }
@@ -570,41 +348,30 @@ void KisToolSamSelect::startSetImage()
     QRect bounds;
     const QImage image = captureSourceImage(bounds);
     if (image.isNull() || bounds.isEmpty()) {
+        m_predictDirty = false;
         setStatusText(i18n("No canvas image to analyze"));
         return;
     }
     QBuffer buffer;
     if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG")) {
+        m_predictDirty = false;
         setStatusText(i18n("Failed to encode the canvas image"));
         return;
     }
-    QJsonObject body;
-    body.insert(QStringLiteral("image_base64"),
-                QString::fromLatin1(buffer.data().toBase64()));
 
-    QNetworkRequest request(QUrl(serverBaseUrl() + QStringLiteral("/sam2_interactive/set_image")));
-    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    QNetworkRequest request(QUrl(AiServerConfig::serverBaseUrl() + QStringLiteral("/sam2_interactive/set_image")));
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("image/png"));
 
     m_pendingBounds = bounds;
-    m_pendingSource = m_source;
+    m_pendingSampleMode = sampleLayersMode();
+    m_pendingNode = currentNode();
     m_activeRequest = RequestKind::SetImage;
-    m_activeReply = m_nam->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    m_activeReply = m_nam->post(request, buffer.data());
     connect(m_activeReply, &QNetworkReply::finished,
             this, &KisToolSamSelect::handleSetImageReply);
     setBusy(true);
     setStatusText(i18n("Encoding image..."));
     showToast(i18n("SAM 2.1: encoding canvas..."), 2000);
-}
-
-void KisToolSamSelect::schedulePredict()
-{
-    if (m_activeRequest != RequestKind::None) {
-        // Request coalescing: remember that the prompt state changed and
-        // fire the latest prompts once the in-flight request finishes.
-        m_predictDirty = true;
-        return;
-    }
-    sendPredict();
 }
 
 void KisToolSamSelect::sendPredict()
@@ -614,44 +381,42 @@ void KisToolSamSelect::sendPredict()
         setStatusText(i18n("No open document"));
         return;
     }
-    if (m_sessionId.isEmpty() || bounds != m_encodedBounds || m_source != m_encodedSource) {
-        // Session missing or stale (image/bounds/source changed): encode first.
+    const SampleLayersMode sampleMode = sampleLayersMode();
+    const bool layerChanged =
+        (sampleMode == SampleCurrentLayer) && (currentNode() != KisNodeSP(m_encodedNode));
+    if (m_sessionId.isEmpty() || bounds != m_encodedBounds || m_imageDirty
+        || sampleMode != m_encodedSampleMode || layerChanged) {
+        // Session missing or stale (image/bounds/layer changed): encode first.
         m_predictDirty = true;
         startSetImage();
         return;
     }
-    if (m_prompts.isEmpty()) {
-        setStatusText(i18n("Add a point or a box first"));
-        return;
-    }
 
+    // One prompt per request: either a single positive point or a single box.
     QJsonArray points;
     QJsonArray labels;
-    QRectF box;
-    bool hasBox = false;
-    for (const Prompt &prompt : m_prompts) {
-        if (prompt.kind == Prompt::Point) {
-            points.append(QJsonArray{prompt.pixel.x(), prompt.pixel.y()});
-            labels.append(prompt.positive ? 1 : 0);
-        } else {
-            box = prompt.rect;
-            hasBox = true;
-        }
+    QJsonArray box;
+    if (m_pendingPrompt.isBox) {
+        const QRectF rect = m_pendingPrompt.rect;
+        box << rect.x() << rect.y() << rect.right() << rect.bottom();
+    } else {
+        points << QJsonArray{m_pendingPrompt.point.x(), m_pendingPrompt.point.y()};
+        labels << 1;
     }
 
     QJsonObject body;
     body.insert(QStringLiteral("session_id"), m_sessionId);
     body.insert(QStringLiteral("points"), points);
     body.insert(QStringLiteral("labels"), labels);
-    if (hasBox) {
-        body.insert(QStringLiteral("box"),
-                    QJsonArray{box.x(), box.y(), box.right(), box.bottom()});
+    if (!box.isEmpty()) {
+        body.insert(QStringLiteral("box"), box);
     }
     body.insert(QStringLiteral("multimask_output"), true);
 
-    QNetworkRequest request(QUrl(serverBaseUrl() + QStringLiteral("/sam2_interactive/predict")));
+    QNetworkRequest request(QUrl(AiServerConfig::serverBaseUrl() + QStringLiteral("/sam2_interactive/predict")));
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
 
+    m_inflightAction = m_pendingAction;
     m_activeRequest = RequestKind::Predict;
     m_activeReply = m_nam->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
     connect(m_activeReply, &QNetworkReply::finished,
@@ -665,13 +430,89 @@ void KisToolSamSelect::freeVram()
     if (m_activeRequest != RequestKind::None) {
         return; // busy; do not interleave requests
     }
-    QNetworkRequest request(QUrl(serverBaseUrl() + QStringLiteral("/sam2_interactive/unload")));
+    QNetworkRequest request(QUrl(AiServerConfig::serverBaseUrl() + QStringLiteral("/sam2_interactive/unload")));
     m_activeRequest = RequestKind::Unload;
     m_activeReply = m_nam->post(request, QByteArray());
     connect(m_activeReply, &QNetworkReply::finished,
             this, &KisToolSamSelect::handleUnloadReply);
     setBusy(true);
     setStatusText(i18n("Freeing VRAM..."));
+}
+
+void KisToolSamSelect::checkServerHealth()
+{
+    if (m_healthReply) {
+        return; // a probe is already in flight
+    }
+    setConnState(ConnState::Unknown); // grey lamp, "checking..." tooltip
+    QNetworkRequest request(QUrl(AiServerConfig::serverBaseUrl()
+                                 + QStringLiteral("/sam2_interactive/health")));
+    m_healthReply = m_nam->get(request);
+    connect(m_healthReply, &QNetworkReply::finished,
+            this, &KisToolSamSelect::handleHealthReply);
+}
+
+void KisToolSamSelect::handleHealthReply()
+{
+    QNetworkReply *reply = qobject_cast<QNetworkReply *>(sender());
+    if (!reply) {
+        return;
+    }
+    if (reply != m_healthReply) {
+        reply->deleteLater();
+        return;
+    }
+    m_healthReply = nullptr;
+    const QNetworkReply::NetworkError err = reply->error();
+    const int httpStatus =
+        reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    reply->deleteLater();
+    if (err == QNetworkReply::NoError && httpStatus == 200) {
+        setConnState(ConnState::Connected);
+    } else {
+        setConnState(ConnState::Disconnected);
+    }
+}
+
+void KisToolSamSelect::configureServerUrl()
+{
+    QString newUrl;
+    if (!AiServerConfig::promptServerUrl(m_optionWidget, &newUrl)) {
+        return;
+    }
+    // The URL changed: the encoded session belongs to the old server.
+    m_sessionId.clear();
+    m_imageDirty = true;
+    checkServerHealth();
+}
+
+void KisToolSamSelect::setConnState(ConnState state)
+{
+    m_connState = state;
+    if (!m_connLamp) {
+        return;
+    }
+    const QString url = AiServerConfig::serverBaseUrl();
+    QString color;
+    QString tooltip;
+    switch (state) {
+    case ConnState::Connected:
+        color = QStringLiteral("#2ecc71");
+        tooltip = i18n("Connected: %1").arg(url);
+        break;
+    case ConnState::Disconnected:
+        color = QStringLiteral("#e74c3c");
+        tooltip = i18n("Disconnected: %1").arg(url);
+        break;
+    case ConnState::Unknown:
+    default:
+        color = QStringLiteral("#888888");
+        tooltip = i18n("Server: %1 (checking...)").arg(url);
+        break;
+    }
+    m_connLamp->setStyleSheet(QStringLiteral("background-color: %1; border-radius: 5px;")
+                                  .arg(color));
+    m_connLamp->setToolTip(tooltip);
 }
 
 void KisToolSamSelect::handleSetImageReply()
@@ -695,6 +536,8 @@ void KisToolSamSelect::handleSetImageReply()
     reply->deleteLater();
 
     if (err != QNetworkReply::NoError) {
+        setConnState(ConnState::Disconnected);
+        m_predictDirty = false;
         setBusy(false);
         const QString msg = (httpStatus == 404)
                                 ? i18n("SAM 2.1: restart ComfyUI (route 404)")
@@ -703,17 +546,21 @@ void KisToolSamSelect::handleSetImageReply()
         showToast(msg, 4500);
         return;
     }
+    setConnState(ConnState::Connected);
     const QJsonObject object = QJsonDocument::fromJson(payload).object();
 
     m_sessionId = object.value(QStringLiteral("session_id")).toString();
     m_encodedBounds = m_pendingBounds;
-    m_encodedSource = m_pendingSource;
+    m_encodedSampleMode = m_pendingSampleMode;
+    m_encodedNode = m_pendingNode;
     if (m_sessionId.isEmpty()) {
+        m_predictDirty = false;
         setBusy(false);
         setStatusText(i18n("ComfyUI returned no session id"));
         showToast(i18n("SAM 2.1: invalid server response"), 3500);
         return;
     }
+    m_imageDirty = false;
     if (m_predictDirty) {
         m_predictDirty = false;
         sendPredict();
@@ -744,10 +591,12 @@ void KisToolSamSelect::handlePredictReply()
     reply->deleteLater();
 
     if (networkError != QNetworkReply::NoError) {
+        setConnState(ConnState::Disconnected);
         if (httpStatus == 404) {
             // Session expired or evicted: re-encode the image and retry.
             m_sessionId.clear();
-            schedulePredict();
+            m_predictDirty = true;
+            startSetImage();
             return;
         }
         setBusy(false);
@@ -756,6 +605,7 @@ void KisToolSamSelect::handlePredictReply()
         showToast(msg, 4000);
         return;
     }
+    setConnState(ConnState::Connected);
 
     const QJsonObject object = QJsonDocument::fromJson(payload).object();
     const QJsonArray scoreArray = object.value(QStringLiteral("scores")).toArray();
@@ -787,11 +637,14 @@ void KisToolSamSelect::handlePredictReply()
     }
 
     m_bestIndex = qBound(0, object.value(QStringLiteral("best_index")).toInt(),
-                         m_masks.size() - 1);
+                         static_cast<int>(m_masks.size()) - 1);
     m_activeCandidate = m_bestIndex;
     const double predictMs = object.value(QStringLiteral("predict_ms")).toDouble();
     setStatusText(i18n("SAM 2.1 · %1 ms").arg(QString::number(predictMs, 'f', 0)));
-    applyCandidate(m_bestIndex);
+    // Apply with the action snapshotted at mouse release, never with the
+    // live selectionAction(): the user may have released Shift/Alt already.
+    m_lastAppliedAction = m_inflightAction;
+    applyCandidate(m_bestIndex, m_inflightAction);
     refreshCandidateButtons();
 
     if (m_predictDirty) {
@@ -818,6 +671,7 @@ void KisToolSamSelect::handleUnloadReply()
     const bool ok = reply->error() == QNetworkReply::NoError;
     const QString errorText = reply->errorString();
     reply->deleteLater();
+    setConnState(ok ? ConnState::Connected : ConnState::Disconnected);
     if (ok) {
         m_sessionId.clear();
         setStatusText(i18n("VRAM freed"));
@@ -831,7 +685,7 @@ void KisToolSamSelect::handleUnloadReply()
 // Selection application
 // ---------------------------------------------------------------------------
 
-void KisToolSamSelect::applyCandidate(int index)
+void KisToolSamSelect::applyCandidate(int index, SelectionAction action)
 {
     if (index < 0 || index >= m_masks.size()) {
         return;
@@ -846,7 +700,7 @@ void KisToolSamSelect::applyCandidate(int index)
     }
 
     QImage mask = m_masks.at(index);
-    if (m_invert) {
+    if (m_invertCheck && m_invertCheck->isChecked()) {
         QImage inverted = mask.convertToFormat(QImage::Format_Grayscale8);
         for (int y = 0; y < inverted.height(); ++y) {
             uchar *line = inverted.scanLine(y);
@@ -860,7 +714,8 @@ void KisToolSamSelect::applyCandidate(int index)
         mask = mask.scaled(bounds.size(), Qt::IgnoreAspectRatio, Qt::FastTransformation);
     }
 
-    KisPixelSelectionSP selection = new KisPixelSelection();
+    KisPixelSelectionSP selection =
+        new KisPixelSelection(new KisSelectionDefaultBounds(image->projection()));
     // writeBytes() expects tightly packed rows; constScanLine() may carry
     // Qt padding after the first width() bytes, so copy row by row.
     for (int y = 0; y < mask.height(); ++y) {
@@ -868,25 +723,42 @@ void KisToolSamSelect::applyCandidate(int index)
         selection->writeBytes(row, bounds.x(), bounds.y() + y, mask.width(), 1);
     }
 
-    if (m_feather > 0) {
-        KisFeatherSelectionFilter feather(m_feather);
-        feather.process(selection, QRect(bounds.x(), bounds.y(), mask.width(), mask.height()));
+    // Krita's native selection adjustments from KisSelectionOptions.
+    const int grow = growSelection();
+    const int feather = featherSelection();
+    if (grow > 0) {
+        KisGrowSelectionFilter filter(grow, grow);
+        const QRect rect = selection->selectedRect();
+        filter.process(selection, (rect.isValid() ? rect : bounds).adjusted(-grow, -grow, grow, grow));
+    } else if (grow < 0) {
+        KisShrinkSelectionFilter filter(-grow, -grow, false);
+        const QRect rect = selection->selectedRect();
+        filter.process(selection, rect.isValid() ? rect : bounds);
     }
+    if (feather > 0) {
+        KisFeatherSelectionFilter filter(feather);
+        const QRect rect = selection->selectedRect();
+        filter.process(selection,
+                       (rect.isValid() ? rect : bounds).adjusted(-feather, -feather, feather, feather));
+    } else if (antiAliasSelection()) {
+        KisAntiAliasSelectionFilter filter;
+        const QRect rect = selection->selectedRect();
+        filter.process(selection, rect.isValid() ? rect : bounds);
+    }
+    selection->invalidateOutlineCache();
 
     KisCanvas2 *kisCanvas = qobject_cast<KisCanvas2 *>(canvas());
     if (!kisCanvas) {
         return;
     }
+    KisProcessingApplicator applicator(image,
+                                       currentNode(),
+                                       KisProcessingApplicator::NO_IMAGE_UPDATES,
+                                       KisImageSignalVector(),
+                                       kundo2_i18n("SAM 2.1 Select"));
     KisSelectionToolHelper helper(kisCanvas, kundo2_i18n("SAM 2.1 Select"));
-    const ApplyMode effectiveMode = m_overrideApplyMode ? m_overrideApplyValue : m_applyMode;
-    SelectionAction action = SELECTION_REPLACE;
-    switch (effectiveMode) {
-    case ApplyMode::Add:       action = SELECTION_ADD;       break;
-    case ApplyMode::Subtract:  action = SELECTION_SUBTRACT;  break;
-    case ApplyMode::Intersect: action = SELECTION_INTERSECT; break;
-    case ApplyMode::Replace:   action = SELECTION_REPLACE;   break;
-    }
-    helper.selectPixelSelection(selection, action);
+    helper.selectPixelSelection(applicator, selection, action);
+    applicator.end();
 }
 
 void KisToolSamSelect::updateCanvas()
@@ -897,7 +769,8 @@ void KisToolSamSelect::updateCanvas()
 }
 
 // ---------------------------------------------------------------------------
-// Tool options widget
+// Tool options widget -- native KisSelectionOptions plus a compact SAM 2.1
+// section (exact Vision Tools pattern).
 // ---------------------------------------------------------------------------
 
 QWidget *KisToolSamSelect::createOptionWidget()
@@ -906,9 +779,19 @@ QWidget *KisToolSamSelect::createOptionWidget()
         return m_optionWidget;
     }
 
-    QWidget *widget = new QWidget;
-    widget->setObjectName(QStringLiteral("samselect_options"));
-    QVBoxLayout *layout = new QVBoxLayout(widget);
+    KisToolSelect::createOptionWidget();
+    KisSelectionOptions *selectionWidget = selectionOptionWidget();
+    if (!selectionWidget) {
+        return nullptr;
+    }
+    // A different reference-layer setting changes what the SAM server sees.
+    connect(selectionWidget, &KisSelectionOptions::referenceLayersChanged,
+            this, [this](KisSelectionOptions::ReferenceLayers) {
+                m_imageDirty = true;
+            });
+
+    QWidget *samWidget = new QWidget(selectionWidget);
+    QVBoxLayout *layout = new QVBoxLayout(samWidget);
     layout->setContentsMargins(4, 4, 4, 4);
     layout->setSpacing(3);
 
@@ -916,14 +799,14 @@ QWidget *KisToolSamSelect::createOptionWidget()
     QHBoxLayout *candidateRow = new QHBoxLayout;
     candidateRow->setSpacing(3);
     for (int i = 0; i < 3; ++i) {
-        QToolButton *button = new QToolButton(widget);
+        QToolButton *button = new QToolButton(samWidget);
         button->setText(QString::number(i + 1));
         button->setCheckable(true);
         button->setEnabled(false);
         button->setFixedWidth(72);
         connect(button, &QToolButton::clicked, this, [this, i]() {
             m_activeCandidate = i;
-            applyCandidate(i);
+            applyCandidate(i, m_lastAppliedAction);
             refreshCandidateButtons();
         });
         m_candidateButtons[i] = button;
@@ -931,102 +814,51 @@ QWidget *KisToolSamSelect::createOptionWidget()
     }
     layout->addLayout(candidateRow);
 
-    // Selection mode row.
-    QHBoxLayout *modeRow = new QHBoxLayout;
-    modeRow->setSpacing(3);
-    const char *const modeNames[4] = {"Replace", "Add", "Subtract", "Intersect"};
-    for (int i = 0; i < 4; ++i) {
-        QToolButton *button = new QToolButton(widget);
-        button->setText(QString::fromUtf8(modeNames[i]));
-        button->setCheckable(true);
-        button->setChecked(i == 0);
-        connect(button, &QToolButton::clicked, this, [this, i]() {
-            m_applyMode = static_cast<ApplyMode>(i);
-            for (int j = 0; j < 4; ++j) {
-                m_applyModeButtons[j]->setChecked(j == i);
-            }
-        });
-        m_applyModeButtons[i] = button;
-        modeRow->addWidget(button);
-    }
-    layout->addLayout(modeRow);
-
-    // Source row: Merged / Layer (click = point, hold-drag = box automatically).
-    QHBoxLayout *sourceRow = new QHBoxLayout;
-    sourceRow->setSpacing(3);
-    const char *const sourceNames[2] = {"Merged", "Layer"};
-    for (int i = 0; i < 2; ++i) {
-        QToolButton *button = new QToolButton(widget);
-        button->setText(QString::fromUtf8(sourceNames[i]));
-        button->setCheckable(true);
-        button->setChecked(i == 0);
-        connect(button, &QToolButton::clicked, this, [this, i]() {
-            m_source = (i == 0) ? SourceMode::Merged : SourceMode::Layer;
-            m_sourceModeButtons[0]->setChecked(i == 0);
-            m_sourceModeButtons[1]->setChecked(i == 1);
-            // A different source invalidates the encoded session.
-            m_sessionId.clear();
-        });
-        m_sourceModeButtons[i] = button;
-        sourceRow->addWidget(button);
-    }
-    sourceRow->addStretch(1);
-    layout->addLayout(sourceRow);
-
-    // Polish row: Invert + Feather.
-    QHBoxLayout *polishRow = new QHBoxLayout;
-    polishRow->setSpacing(3);
-    m_invertCheck = new QCheckBox(i18n("Invert"), widget);
-    connect(m_invertCheck, &QCheckBox::toggled, this, &KisToolSamSelect::reapplyActiveCandidate);
-    polishRow->addWidget(m_invertCheck);
-    polishRow->addWidget(new QLabel(i18n("Feather"), widget));
-    m_featherSpin = new QSpinBox(widget);
-    m_featherSpin->setRange(0, 30);
-    m_featherSpin->setSuffix(QStringLiteral(" px"));
-    m_featherSpin->setFixedWidth(70);
-    connect(m_featherSpin, QOverload<int>::of(&QSpinBox::valueChanged),
+    // Compact control row: Invert + Free VRAM.
+    QHBoxLayout *controlRow = new QHBoxLayout;
+    controlRow->setSpacing(3);
+    m_invertCheck = new QCheckBox(i18n("Invert"), samWidget);
+    connect(m_invertCheck, &QCheckBox::toggled,
             this, &KisToolSamSelect::reapplyActiveCandidate);
-    polishRow->addWidget(m_featherSpin);
-    polishRow->addStretch(1);
-    layout->addLayout(polishRow);
-
-    // Action row: Clear, Free VRAM.
-    QHBoxLayout *actionRow = new QHBoxLayout;
-    actionRow->setSpacing(3);
-    QToolButton *clearButton = new QToolButton(widget);
-    clearButton->setText(i18n("Clear"));
-    connect(clearButton, &QToolButton::clicked, this, [this]() {
-        clearPrompts();
-        cancelActiveRequest(); // a stale prediction must not re-apply after Clear
-        m_masks.clear();
-        m_scores.clear();
-        m_bestIndex = 0;
-        m_activeCandidate = -1;
-        refreshCandidateButtons();
-        setStatusText(i18n("Ready"));
-    });
-    actionRow->addWidget(clearButton);
-    QToolButton *freeButton = new QToolButton(widget);
+    controlRow->addWidget(m_invertCheck);
+    QToolButton *freeButton = new QToolButton(samWidget);
     freeButton->setText(i18n("Free VRAM"));
     connect(freeButton, &QToolButton::clicked, this, &KisToolSamSelect::freeVram);
-    actionRow->addWidget(freeButton);
-    actionRow->addStretch(1);
-    layout->addLayout(actionRow);
+    controlRow->addWidget(freeButton);
+    controlRow->addStretch(1);
+    layout->addLayout(controlRow);
 
-    m_statusLabel = new QLabel(i18n("Ready"), widget);
+    // Status row: connection lamp + status text + server button.
+    QHBoxLayout *statusRow = new QHBoxLayout;
+    statusRow->setSpacing(4);
+    m_connLamp = new QLabel(samWidget);
+    m_connLamp->setFixedSize(10, 10);
+    statusRow->addWidget(m_connLamp);
+    m_statusLabel = new QLabel(i18n("Ready"), samWidget);
     m_statusLabel->setWordWrap(false);
-    layout->addWidget(m_statusLabel);
+    statusRow->addWidget(m_statusLabel, 1);
+    QToolButton *serverButton = new QToolButton(samWidget);
+    serverButton->setText(i18n("Server..."));
+    connect(serverButton, &QToolButton::clicked,
+            this, &KisToolSamSelect::configureServerUrl);
+    statusRow->addWidget(serverButton);
+    layout->addLayout(statusRow);
+    setConnState(m_connState);
 
-    m_progressBar = new QProgressBar(widget);
+    m_progressBar = new QProgressBar(samWidget);
     m_progressBar->setRange(0, 0);
     m_progressBar->setTextVisible(false);
     m_progressBar->setFixedHeight(6);
     m_progressBar->setVisible(false);
     layout->addWidget(m_progressBar);
 
-    layout->addStretch(1);
-    m_optionWidget = widget;
-    return widget;
+    KisOptionCollectionWidgetWithHeader *samSection =
+        new KisOptionCollectionWidgetWithHeader(i18n("SAM 2.1"));
+    samSection->appendWidget("sam2Controls", samWidget);
+    selectionWidget->appendWidget("sam2Section", samSection);
+
+    m_optionWidget = selectionWidget;
+    return m_optionWidget;
 }
 
 void KisToolSamSelect::setStatusText(const QString &text)
@@ -1038,10 +870,11 @@ void KisToolSamSelect::setStatusText(const QString &text)
 
 void KisToolSamSelect::setBusy(bool busy)
 {
-    useCursor(busy ? KisCursor::waitCursor() : KisCursor::crossCursor());
+    m_busy = busy;
     if (m_progressBar) {
         m_progressBar->setVisible(busy);
     }
+    resetCursorStyle();
 }
 
 void KisToolSamSelect::showToast(const QString &text, int timeoutMs)
@@ -1072,13 +905,203 @@ void KisToolSamSelect::refreshCandidateButtons()
 
 void KisToolSamSelect::reapplyActiveCandidate()
 {
-    if (m_invertCheck) {
-        m_invert = m_invertCheck->isChecked();
-    }
-    if (m_featherSpin) {
-        m_feather = m_featherSpin->value();
-    }
     if (m_activeCandidate >= 0 && m_activeCandidate < m_masks.size()) {
-        applyCandidate(m_activeCandidate);
+        applyCandidate(m_activeCandidate, m_lastAppliedAction);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Toolbox-icon right-click quick settings menu (multi-view/multi-document safe)
+// ---------------------------------------------------------------------------
+
+void KisToolSamSelect::setupToolBoxContextMenu(bool claimOwnership)
+{
+    KisCanvas2 *kisCanvas = qobject_cast<KisCanvas2 *>(canvas());
+    if (!kisCanvas || !kisCanvas->viewManager()) {
+        return;
+    }
+    KisMainWindow *mainWindow = kisCanvas->viewManager()->mainWindow();
+    if (!mainWindow) {
+        return;
+    }
+    // The toolbox button's objectName is the KoToolAction id, which equals the
+    // factory id, which equals toolId() -- so this finds exactly our button.
+    QToolButton *button = mainWindow->findChild<QToolButton *>(toolId());
+    if (!button) {
+        return;
+    }
+    m_toolBoxButton = button;
+
+    // Ownership guard: the constructor timer (claimOwnership == false) only
+    // claims when the button is unowned or already ours; activate()
+    // (claimOwnership == true) always claims for the active document view.
+    QObject *owner = button->property("mm_menu_owner").value<QObject *>();
+    if (claimOwnership || !owner || owner == this) {
+        button->setProperty("mm_menu_owner", QVariant::fromValue<QObject *>(this));
+        m_ownsToolBoxMenu = true;
+    } else {
+        m_ownsToolBoxMenu = false;
+    }
+
+    button->setContextMenuPolicy(Qt::CustomContextMenu);
+    // Qt::UniqueConnection makes repeated calls idempotent; the connection is
+    // dropped automatically when this tool instance is destroyed.
+    connect(button, &QToolButton::customContextMenuRequested,
+            this, &KisToolSamSelect::showToolBoxMenu, Qt::UniqueConnection);
+}
+
+void KisToolSamSelect::releaseToolBoxMenu()
+{
+    QToolButton *button = m_toolBoxButton.data();
+    if (!button) {
+        return;
+    }
+    QObject *owner = button->property("mm_menu_owner").value<QObject *>();
+    if (owner == this) {
+        button->setProperty("mm_menu_owner", QVariant());
+    }
+    m_toolBoxButton.clear();
+    m_ownsToolBoxMenu = false;
+}
+
+void KisToolSamSelect::showToolBoxMenu(const QPoint &pos)
+{
+    QToolButton *button = m_toolBoxButton.data();
+    if (!button) {
+        return;
+    }
+    // Ignore the request if another tool instance currently owns this button.
+    QObject *owner = button->property("mm_menu_owner").value<QObject *>();
+    if (owner != this) {
+        return;
+    }
+
+    // Make sure the KisSelectionOptions widget exists so the Action / Sample
+    // Layers entries can be synced with it.
+    KisSelectionOptions *selOpts = selectionOptionWidget();
+    if (!selOpts) {
+        createOptionWidget();
+        selOpts = selectionOptionWidget();
+    }
+
+    QMenu menu(button);
+    QAction *header = menu.addAction(i18n("SAM 2.1 Select"));
+    header->setEnabled(false);
+    menu.addSeparator();
+
+    // -- Selection action (exclusive, synced with KisSelectionOptions) -------
+    if (selOpts) {
+        QActionGroup *actionGroup = new QActionGroup(&menu);
+        actionGroup->setExclusive(true);
+        struct ActionDef {
+            QString text;
+            SelectionAction action;
+        };
+        const ActionDef actionDefs[4] = {
+            { i18n("Replace"), SELECTION_REPLACE },
+            { i18n("Add"), SELECTION_ADD },
+            { i18n("Subtract"), SELECTION_SUBTRACT },
+            { i18n("Intersect"), SELECTION_INTERSECT },
+        };
+        const SelectionAction current = selOpts->action();
+        for (const ActionDef &def : actionDefs) {
+            QAction *act = menu.addAction(def.text);
+            act->setCheckable(true);
+            act->setChecked(def.action == current);
+            actionGroup->addAction(act);
+            const SelectionAction action = def.action;
+            connect(act, &QAction::triggered, this, [selOpts, action]() {
+                selOpts->setAction(action);
+            });
+        }
+        menu.addSeparator();
+    }
+
+    // -- Sample Layers (exclusive, synced with KisSelectionOptions) ----------
+    if (selOpts) {
+        QActionGroup *layerGroup = new QActionGroup(&menu);
+        layerGroup->setExclusive(true);
+        QAction *allLayersAct = menu.addAction(i18n("All Layers"));
+        QAction *currentLayerAct = menu.addAction(i18n("Current Layer"));
+        allLayersAct->setCheckable(true);
+        currentLayerAct->setCheckable(true);
+        layerGroup->addAction(allLayersAct);
+        layerGroup->addAction(currentLayerAct);
+        const KisSelectionOptions::ReferenceLayers curLayers = selOpts->referenceLayers();
+        allLayersAct->setChecked(curLayers == KisSelectionOptions::AllLayers);
+        currentLayerAct->setChecked(curLayers == KisSelectionOptions::CurrentLayer);
+        connect(allLayersAct, &QAction::triggered, this, [selOpts]() {
+            selOpts->setReferenceLayers(KisSelectionOptions::AllLayers);
+        });
+        connect(currentLayerAct, &QAction::triggered, this, [selOpts]() {
+            selOpts->setReferenceLayers(KisSelectionOptions::CurrentLayer);
+        });
+        menu.addSeparator();
+    }
+
+    // -- Candidates (only when the last predict returned masks) -------------
+    if (!m_masks.isEmpty()) {
+        QAction *candHeader = menu.addAction(i18n("Candidates"));
+        candHeader->setEnabled(false);
+        QActionGroup *candGroup = new QActionGroup(&menu);
+        candGroup->setExclusive(true);
+        const int count = qMin(3, static_cast<int>(m_masks.size()));
+        for (int i = 0; i < count; ++i) {
+            QAction *act = menu.addAction(QStringLiteral("Candidate %1").arg(i + 1));
+            act->setCheckable(true);
+            act->setChecked(i == m_activeCandidate);
+            candGroup->addAction(act);
+            connect(act, &QAction::triggered, this, [this, i]() {
+                m_activeCandidate = i;
+                applyCandidate(i, m_lastAppliedAction);
+                refreshCandidateButtons();
+            });
+        }
+        menu.addSeparator();
+    }
+
+    // -- Invert (checkable, synced with the option-widget checkbox) ----------
+    QAction *invertAct = menu.addAction(i18n("Invert"));
+    invertAct->setCheckable(true);
+    invertAct->setChecked(m_invertCheck && m_invertCheck->isChecked());
+    connect(invertAct, &QAction::toggled, this, [this](bool on) {
+        if (m_invertCheck) {
+            m_invertCheck->setChecked(on); // fires reapplyActiveCandidate()
+        }
+    });
+
+    // -- Server connection ---------------------------------------------------
+    menu.addSeparator();
+    QAction *connAct = menu.addAction(m_connState == ConnState::Connected
+                                          ? i18n("Server: Connected")
+                                          : i18n("Server: Disconnected"));
+    connAct->setEnabled(false);
+    QAction *serverUrlAct = menu.addAction(i18n("ComfyUI Server URL..."));
+    connect(serverUrlAct, &QAction::triggered,
+            this, &KisToolSamSelect::configureServerUrl);
+    QAction *testAct = menu.addAction(i18n("Test Connection"));
+    connect(testAct, &QAction::triggered,
+            this, &KisToolSamSelect::checkServerHealth);
+
+    // -- Free VRAM / Show Tool Options ---------------------------------------
+    menu.addSeparator();
+    QAction *freeAct = menu.addAction(i18n("Free VRAM"));
+    connect(freeAct, &QAction::triggered, this, &KisToolSamSelect::freeVram);
+    QAction *showAct = menu.addAction(i18n("Show Tool Options"));
+    connect(showAct, &QAction::triggered, this, [this]() {
+        KisCanvas2 *kisCanvas = qobject_cast<KisCanvas2 *>(canvas());
+        if (!kisCanvas || !kisCanvas->viewManager()) {
+            return;
+        }
+        KisMainWindow *mainWindow = kisCanvas->viewManager()->mainWindow();
+        if (!mainWindow) {
+            return;
+        }
+        if (QDockWidget *dock = mainWindow->findChild<QDockWidget *>(QStringLiteral("sharedtooldocker"))) {
+            dock->show();
+            dock->raise();
+        }
+    });
+
+    menu.exec(button->mapToGlobal(pos));
 }
