@@ -100,12 +100,19 @@ KisToolRemoveBg::~KisToolRemoveBg()
 void KisToolRemoveBg::activate(const QSet<KoShape *> &shapes)
 {
     KisToolSelect::activate(shapes);
+    const bool alreadyHooked = !m_toolBoxButton.isNull();
     // Claim/refresh the toolbox context menu on every activation: the active
     // document view always owns the menu of its own toolbox button.
     setupToolBoxContextMenu(true);
     // Lazily fetch the model list once, while ComfyUI may be reachable. The
     // reply doubles as the connection health check for the green/red lamp.
     fetchModels();
+    // If this tool instance was created lazily during the user's first
+    // left-click on the toolbox button, onToolBoxButtonClicked() was not
+    // connected yet for that click -- trigger once when cursor is on the icon.
+    if (!alreadyHooked && m_toolBoxButton && m_toolBoxButton->underMouse()) {
+        QTimer::singleShot(0, this, &KisToolRemoveBg::runFullImage);
+    }
 }
 
 void KisToolRemoveBg::deactivate()
@@ -1044,6 +1051,21 @@ void KisToolRemoveBg::setupToolBoxContextMenu(bool claimOwnership)
     // dropped automatically when this tool instance is destroyed.
     connect(button, &QToolButton::customContextMenuRequested,
             this, &KisToolRemoveBg::showToolBoxMenu, Qt::UniqueConnection);
+    connect(button, &QToolButton::clicked,
+            this, &KisToolRemoveBg::onToolBoxButtonClicked, Qt::UniqueConnection);
+}
+
+void KisToolRemoveBg::onToolBoxButtonClicked()
+{
+    QToolButton *button = m_toolBoxButton.data();
+    if (!button) {
+        return;
+    }
+    QObject *owner = button->property("mm_menu_owner").value<QObject *>();
+    if (owner != this) {
+        return;
+    }
+    runFullImage();
 }
 
 void KisToolRemoveBg::releaseToolBoxMenu()

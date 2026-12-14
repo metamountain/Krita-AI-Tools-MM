@@ -71,6 +71,7 @@ protected:
 
 private Q_SLOTS:
     void showToolBoxMenu(const QPoint &pos);
+    void onToolBoxButtonClicked();
 
 private:
     enum class OutputMode { Mask, NewLayer, Selection, Erase };
