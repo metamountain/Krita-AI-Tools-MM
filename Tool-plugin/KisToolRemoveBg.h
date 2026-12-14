@@ -71,7 +71,6 @@ protected:
 
 private Q_SLOTS:
     void showToolBoxMenu(const QPoint &pos);
-    void onToolBoxButtonClicked();
 
 private:
     enum class OutputMode { Mask, NewLayer, Selection, Erase };
@@ -86,7 +85,6 @@ private:
 
     // -- gesture / request --------------------------------------------------
     void submitRequest(bool box, const QRectF &boxRect, SelectionAction action);
-    void runFullImage();
 
     // -- networking ---------------------------------------------------------
     QRect currentImageBounds();

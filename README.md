@@ -38,11 +38,11 @@ One-click high-resolution cutout and true 8-bit soft alpha matting directly on t
 
 | Input | Action |
 | --- | --- |
-| **Left-click** (or **Run Full Image**) | Removes background across the full canvas / active layer |
+| **Left-click** | Removes background across the full canvas / active layer (or inside the active selection if one exists) |
 | **Left-click, hold & drag** (≥ 6 px) | Runs background removal only inside the dragged box |
 | **Active Krita selection present** | Region criterion: the run is cropped to `selectedExactRect()` (the model focuses its full resolution on the selected object) and the returned matte is multiplied by the selection's soft alpha — outside the selection stays fully transparent, feathered edges blend cleanly, and the selection stays active. Exception: **Shift+Add / Alt+Subtract** in Selection output mode select new objects anywhere and ignore the existing selection. |
 | **`Shift` / `Alt` + Click or Drag** | In **Selection** output mode: native Add / Subtract |
-| **Right-click on toolbox icon** | Quick settings popup (Model picker, Output mode, Sample layers, Invert, Run Full Image, Server URL, Connection test, Free VRAM) |
+| **Right-click on toolbox icon** | Quick settings popup (Model picker, Output mode, Sample layers, Invert, Server URL, Connection test, Free VRAM) |
 
 - **Supported local ComfyUI models** (auto-discovered from `ComfyUI/models/RMBG/`, zero downloads):
   - **BiRefNet HR (2K)** (`BiRefNet-HR.safetensors`) — sharp high-resolution cutouts
