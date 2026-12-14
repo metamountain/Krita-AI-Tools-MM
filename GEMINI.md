@@ -62,10 +62,12 @@ by an existing **ComfyUI** GPU server over plain HTTP:
 
 | Path | Contents |
 | --- | --- |
+| `__init__.py` | Root ComfyUI custom-node entry point (delegates to `comfyui_sam2_interactive` for 1-click ComfyUI-Manager Git URL installs) |
 | `Tool-plugin/` | `AiServerConfig.{h,cpp}`, `KisToolSamSelect.{h,cpp}`, `KisToolRemoveBg.{h,cpp}`, `SamSelectToolPlugin.{h,cpp}`, `CMakeLists.txt`, `kritatoolsamselect.json`, `tool_samselect.qrc`, `dark_sam2_select.svg`, `light_sam2_select.svg`, `dark_rmbg.svg`, `light_rmbg.svg` |
 | `plugin/sam2_select/` | Python loader `__init__.py`, `manual.html`, `lib/kritatoolsamselect.dll`, `sam2_select.svg` |
 | `plugin/sam2_select.desktop` | Krita Python plugin descriptor (`X-Krita-Manual=manual.html`) |
-| `comfyui_sam2_interactive/` | `__init__.py`, `engine.py` (SAM 2.1), `rmbg_engine.py` (BiRefNet / RMBG-2.0), `routes.py` |
+| `comfyui_sam2_interactive/` | `__init__.py` (with duplicate-registration guard), `engine.py` (SAM 2.1), `rmbg_engine.py` (BiRefNet / RMBG-2.0), `routes.py` |
+| `tools/` | `build_release_zip.py` — builds the 1-click Krita plugin ZIP (explicit dir entries, no `__pycache__`) |
 | `tests/` | `test_backend.py` (SAM 2 GPU + HTTP), `test_rmbg_backend.py` (BiRefNet / RMBG-2.0 GPU + HTTP) |
 | `docs/` | `PITFALLS.md` (verified build/runtime pitfalls), `assets/demo.gif` (README live demo) |
 
@@ -130,4 +132,9 @@ D:\Coding\MCP\rags\.venv\Scripts\python.exe D:\Coding\Krita\krita-clonestamp\too
 Remove-Item Env:CUDA_VISIBLE_DEVICES -ErrorAction SilentlyContinue
 D:\ComfyUI_windows_portable\python_embeded\python.exe D:\Coding\Krita\Krita-AI-Tools-MM\tests\test_backend.py
 D:\ComfyUI_windows_portable\python_embeded\python.exe D:\Coding\Krita\Krita-AI-Tools-MM\tests\test_rmbg_backend.py
+
+# 6. Build & verify 1-click Krita release ZIP (must print OK)
+D:\Coding\MCP\rags\.venv\Scripts\python.exe D:\Coding\Krita\Krita-AI-Tools-MM\tools\build_release_zip.py v1.0.0
+D:\Coding\MCP\rags\.venv\Scripts\python.exe D:\Coding\Krita\krita-clonestamp\tools\check_plugin_zip.py `
+    D:\Coding\Krita\tmp\Krita-AI-Tools-MM-v1.0.0-krita6.0.5-win64.zip
 ```
